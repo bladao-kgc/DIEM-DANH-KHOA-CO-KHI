@@ -15,6 +15,8 @@ const ACTION_LABEL = {
   student_status: 'Khoá/mở SV', add_student: 'Thêm sinh viên', remove_student: 'Xoá SV khỏi lớp',
   create_class: 'Tạo lớp học', update_class: 'Sửa lớp học', delete_class: 'Xoá lớp học',
   import_students: 'Nhập danh sách từ file', update_account: 'Sửa tài khoản', delete_account: 'Xoá tài khoản',
+  bulk_create_sessions: 'Tạo buổi định kỳ', backup: 'Sao lưu CSDL', auto_backup: 'Tự động sao lưu',
+  restore_backup: 'Khôi phục CSDL', lock_default_admin: 'Khoá admin mặc định', reset_admin: 'Khôi phục admin',
 };
 
 export default function AuditPage() {

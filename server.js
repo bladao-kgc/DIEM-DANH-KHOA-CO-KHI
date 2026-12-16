@@ -3,7 +3,7 @@
    Chạy:  node server.js   ->  http://localhost:3000
    ============================================================ */
 import { createServer } from 'node:http';
-import { readFile, stat, mkdir } from 'node:fs/promises';
+import { readFile, stat, mkdir, readdir, unlink, copyFile } from 'node:fs/promises';
 import { randomBytes, scryptSync, timingSafeEqual, createHmac } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,7 +20,9 @@ const HOST = process.env.HOST || '0.0.0.0';
 const COOKIE = 'khdd_token';
 const TOKEN_TTL = 1000 * 60 * 60 * 12; // 12 giờ
 const MAX_BODY = 1024 * 1024;
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'Admin@123';
+const ADMIN_PASSWORD_FROM_ENV = process.env.ADMIN_PASSWORD || '';
+/* Không dùng mật khẩu mặc định công khai: nếu chưa cấu hình thì sinh ngẫu nhiên */
+const ADMIN_PASSWORD = ADMIN_PASSWORD_FROM_ENV || randomBytes(12).toString('base64url');
 
 /* Mã loại điểm (+) / trừ (-) */
 const CODES = {
@@ -42,11 +44,20 @@ const CODES = {
 /* ----------------------------- CSDL ----------------------------- */
 const dataDir = path.join(__dirname, 'data');
 await mkdir(dataDir, { recursive: true });
-const db = new DatabaseSync(path.join(dataDir, 'diemdanh.db'));
-db.exec('PRAGMA journal_mode = WAL;');
-db.exec('PRAGMA foreign_keys = ON;');
+const DB_PATH = path.join(dataDir, 'diemdanh.db');
+const backupDir = path.join(dataDir, 'backups');
 
-db.exec(`
+/* Mở CSDL. Tách riêng để có thể đóng/mở lại khi khôi phục bản sao lưu. */
+let db;
+function openDatabase() {
+  db = new DatabaseSync(DB_PATH);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA foreign_keys = ON;');
+  db.exec(SCHEMA_SQL);
+  return db;
+}
+
+const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS config (
   key   TEXT PRIMARY KEY,
   value TEXT
@@ -143,8 +154,9 @@ CREATE INDEX IF NOT EXISTS idx_sessions_class_date ON sessions(class_id, date);
 CREATE INDEX IF NOT EXISTS idx_records_session ON records(session_id);
 CREATE INDEX IF NOT EXISTS idx_ded_student ON deductions(student_id, class_id);
 CREATE INDEX IF NOT EXISTS idx_scores_student ON exam_scores(student_id);
-`);
+`;
 
+openDatabase();
 function q1(sql, ...a) { return db.prepare(sql).get(...a); }
 function qa(sql, ...a) { return db.prepare(sql).all(...a); }
 function run(sql, ...a) { return db.prepare(sql).run(...a); }
@@ -166,13 +178,15 @@ function verifyPassword(pw, stored) {
   } catch { return false; }
 }
 
-const jwtSecret = (() => {
-  const row = q1('SELECT value FROM config WHERE key=?', 'jwt_secret');
+const jwtSecretRow = () => q1('SELECT value FROM config WHERE key=?', 'jwt_secret');
+function loadJwtSecret() {
+  const row = jwtSecretRow();
   if (row) return row.value;
   const s = randomBytes(48).toString('hex');
   run('INSERT OR REPLACE INTO config(key,value) VALUES(?,?)', 'jwt_secret', s);
   return s;
-})();
+}
+let jwtSecret = loadJwtSecret();
 
 const STUDENT_HASH = hashPassword(process.env.STUDENT_PASSWORD || '123456');
 const ADMIN_HASH = hashPassword(ADMIN_PASSWORD);
@@ -287,17 +301,123 @@ function attendancePolicyStatus(stats, maxPct) {
   return { level: 'ok', label: 'Trong giới hạn' };
 }
 
+/* ------------------------- Sao lưu CSDL ------------------------- */
+const BACKUP_HOUR = Math.min(23, Math.max(0, Number(process.env.BACKUP_HOUR ?? 23)));
+const BACKUP_KEEP = Math.max(3, Math.min(365, Number(process.env.BACKUP_KEEP ?? 14)));
+const pad2 = (n) => String(n).padStart(2, '0');
+function stamp(d = new Date()) {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}_${pad2(d.getHours())}-${pad2(d.getMinutes())}-${pad2(d.getSeconds())}`;
+}
+const today = () => stamp().slice(0, 10);
+
+async function listBackups() {
+  await mkdir(backupDir, { recursive: true });
+  const files = await readdir(backupDir);
+  const out = [];
+  for (const f of files) {
+    if (!f.endsWith('.db')) continue;
+    const st = await stat(path.join(backupDir, f)).catch(() => null);
+    if (st) out.push({ file: f, size: st.size, created_at: st.mtime.toISOString(), auto: f.includes('_auto') });
+  }
+  return out.sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
+}
+
+async function createBackup(tag = 'manual') {
+  await mkdir(backupDir, { recursive: true });
+  const file = `diemdanh_${stamp()}${tag === 'auto' ? '_auto' : ''}.db`;
+  const target = path.join(backupDir, file);
+  db.exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`);
+  const all = await listBackups();
+  for (const old of all.slice(BACKUP_KEEP)) await unlink(path.join(backupDir, old.file)).catch(() => {});
+  return { file, size: (await stat(target)).size };
+}
+
+/* Tự động sao lưu mỗi ngày 1 lần (kể cả khi vừa khởi động server) */
+async function autoBackupIfNeeded() {
+  const d = today();
+  if (getSetting('last_auto_backup', '') === d) return false;
+  const r = await createBackup('auto');
+  run("INSERT OR REPLACE INTO config(key,value) VALUES('last_auto_backup',?)", d);
+  audit(null, 'auto_backup', r.file);
+  return r.file;
+}
+
+function nextBackupTime() {
+  const next = new Date();
+  next.setHours(BACKUP_HOUR, 0, 0, 0);
+  if (next <= new Date()) next.setDate(next.getDate() + 1);
+  return next;
+}
+
+function scheduleDailyBackup() {
+  const next = nextBackupTime();
+  const timer = setTimeout(async () => {
+    try { await autoBackupIfNeeded(); } catch (e) { console.error('auto backup:', e.message); }
+    scheduleDailyBackup();
+  }, next - new Date());
+  timer.unref?.();
+}
+
+/* Khôi phục CSDL từ 1 bản sao lưu (tạo bản an toàn trước khi ghi đè) */
+async function restoreBackup(file) {
+  const safeName = path.basename(String(file || ''));
+  assert(/^[\w.-]+\.db$/.test(safeName), 'Tên tệp sao lưu không hợp lệ');
+  const src = path.join(backupDir, safeName);
+  const st = await stat(src).catch(() => null);
+  assert(st, 'Không tìm thấy bản sao lưu', 404);
+  const safety = await createBackup('manual');
+  db.close();
+  for (const ext of ['-wal', '-shm']) await unlink(DB_PATH + ext).catch(() => {});
+  await copyFile(src, DB_PATH);
+  openDatabase();
+  jwtSecret = randomBytes(48).toString('hex');
+  run("INSERT OR REPLACE INTO config(key,value) VALUES('jwt_secret',?)", jwtSecret);
+  audit(null, 'restore_backup', safeName, `Bản an toàn trước khôi phục: ${safety.file}`);
+  return { file: safeName, safety: safety.file };
+}
+
 /* --------------------------- Init data --------------------------- */
+const DEFAULT_ADMIN = 'admin';
+const DEFAULT_ADMIN_KNOWN = 'Admin@123'; // mật khẩu công khai cũ → phải khoá
+let freshInstall = false;
+
 {
   const has = q1('SELECT COUNT(*) AS n FROM users');
   if (!has || has.n === 0) {
     seedDatabase(db, { ADMIN_HASH, STUDENT_HASH });
-  } else {
-    // đảm bảo luôn có tài khoản admin
-    if (!q1("SELECT 1 AS x FROM users WHERE role='admin'")) {
-      run("INSERT INTO users(username,password_hash,role,full_name) VALUES('admin',?,'admin','Quản trị viên')", ADMIN_HASH);
-    }
+    freshInstall = true;
+  } else if (!q1("SELECT 1 AS x FROM users WHERE role='admin'")) {
+    // đảm bảo luôn có tài khoản quản trị
+    run("INSERT INTO users(username,password_hash,role,full_name) VALUES(?,?,'admin','Quản trị viên')", DEFAULT_ADMIN, ADMIN_HASH);
+    freshInstall = true;
   }
+}
+
+/* Tự khoá tài khoản "admin" nếu nó vẫn dùng mật khẩu mặc định công khai
+   và đã có một quản trị viên khác đang hoạt động. */
+const lockedDefaultAdminBy = (() => {
+  const def = q1('SELECT * FROM users WHERE username=? COLLATE NOCASE', DEFAULT_ADMIN);
+  if (!def || def.role !== 'admin' || def.status !== 'active') return null;
+  if (!verifyPassword(DEFAULT_ADMIN_KNOWN, def.password_hash)) return null;
+  const other = q1("SELECT username FROM users WHERE role='admin' AND status='active' AND id<>?", def.id);
+  if (!other) return null;
+  run("UPDATE users SET status='locked' WHERE id=?", def.id);
+  audit(null, 'lock_default_admin', DEFAULT_ADMIN, `Đã có quản trị khác: ${other.username}`);
+  return other.username;
+})();
+
+/* Khôi phục khẩn cấp: node server.js --reset-admin */
+if (process.argv.includes('--reset-admin')) {
+  const pw = ADMIN_PASSWORD_FROM_ENV || randomBytes(9).toString('base64url');
+  const def = q1('SELECT id FROM users WHERE username=? COLLATE NOCASE', DEFAULT_ADMIN);
+  if (def) run("UPDATE users SET password_hash=?,status='active',role='admin' WHERE id=?", hashPassword(pw), def.id);
+  else run("INSERT INTO users(username,password_hash,role,full_name,status) VALUES(?,?,'admin','Quản trị viên (khôi phục)','active')", DEFAULT_ADMIN, hashPassword(pw));
+  audit(null, 'reset_admin', DEFAULT_ADMIN, 'Khôi phục qua dòng lệnh');
+  console.log(`\n  🔑 Đã khôi phục tài khoản quản trị "${DEFAULT_ADMIN}"`);
+  console.log(`     Tên đăng nhập : ${DEFAULT_ADMIN}`);
+  console.log(`     Mật khẩu mới  : ${pw}`);
+  console.log(`     → Đăng nhập rồi đổi mật khẩu ngay.\n`);
+  process.exit(0);
 }
 
 /* --------------------------- Routes --------------------------- */
@@ -498,12 +618,29 @@ route('GET', '/api/admin/audit', async ({ user }) => {
 
 route('GET', '/api/admin/backup', async ({ user }) => {
   assert(user.role === 'admin', 'Không có quyền', 403);
-  const backupDir = path.join(dataDir, 'backups');
-  await mkdir(backupDir, { recursive: true });
-  const file = `backup_${new Date().toISOString().replace(/[:.]/g, '-')}.db`;
-  const target = path.join(backupDir, file);
-  db.exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`);
-  return { ok: true, file, message: `Sao lưu thành công: data/backups/${file}` };
+  const r = await createBackup('manual');
+  audit(user.id, 'backup', r.file, `${Math.round(r.size / 1024)} KB`);
+  return { ok: true, file: r.file, message: `Sao lưu thành công: data/backups/${r.file}` };
+});
+
+route('GET', '/api/admin/backups', async ({ user }) => {
+  assert(user.role === 'admin', 'Không có quyền', 403);
+  const rows = await listBackups();
+  return {
+    rows,
+    config: {
+      hour: BACKUP_HOUR,
+      keep: BACKUP_KEEP,
+      last_auto: getSetting('last_auto_backup', ''),
+      next: nextBackupTime().toISOString(),
+    },
+  };
+});
+
+route('POST', '/api/admin/restore', async ({ user, body }) => {
+  assert(user.role === 'admin', 'Không có quyền', 403);
+  const r = await restoreBackup(body?.file);
+  return { ok: true, ...r, message: `Đã khôi phục từ ${r.file}. Vui lòng đăng nhập lại.` };
 });
 
 /* Tạo lớp học từ file: vừa tạo lớp, vừa nhập danh sách sinh viên + cấp tài khoản trong một bước */
@@ -636,6 +773,55 @@ route('POST', '/api/sessions', async ({ user, body }) => {
     class_id, date, start_h, end_h, Number(periods) || 4, note || null).lastInsertRowid;
   audit(user.id, 'create_session', class_id, `${date} ${start_h}`);
   return { ok: true, id };
+});
+
+/* Tạo nhiều buổi học theo định kỳ (chọn thứ trong tuần + khoảng ngày) */
+route('POST', '/api/sessions/bulk-create', async ({ user, body }) => {
+  const { class_id, from, to, weekdays, start_h = '07:00', end_h = '11:30', periods = 4, note, skip_existing = true, exclude = [] } = body || {};
+  assert(canAccessClass(user, class_id), 'Không có quyền với lớp này', 403);
+  assert(DATE_RE.test(String(from)) && DATE_RE.test(String(to)), 'Ngày không hợp lệ (yyyy-mm-dd)');
+  const d1 = new Date(`${from}T00:00:00`), d2 = new Date(`${to}T00:00:00`);
+  assert(d1 <= d2, 'Ngày bắt đầu phải trước hoặc bằng ngày kết thúc');
+  const days = Math.round((d2 - d1) / 86400000) + 1;
+  assert(days <= 400, 'Khoảng thời gian tối đa 400 ngày');
+  const wd = Array.isArray(weekdays) ? [...new Set(weekdays.map(Number).filter((n) => n >= 1 && n <= 7))] : [];
+  assert(wd.length > 0, 'Chọn ít nhất một thứ trong tuần');
+  assert(/^\d{2}:\d{2}$/.test(start_h) && /^\d{2}:\d{2}$/.test(end_h), 'Giờ học không hợp lệ');
+  assert(start_h < end_h, 'Giờ kết thúc phải sau giờ bắt đầu');
+  const skip = new Set((Array.isArray(exclude) ? exclude : []).filter((d) => DATE_RE.test(String(d))));
+
+  const targets = [];
+  for (let i = 0; i < days; i++) {
+    const d = new Date(d1.getTime() + i * 86400000);
+    const iso = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    const jsDay = d.getDay(); // 0 = CN
+    const day = jsDay === 0 ? 7 : jsDay; // 1 = T2 … 7 = CN
+    if (!wd.includes(day)) continue;
+    if (skip.has(iso)) continue;
+    targets.push(iso);
+  }
+  assert(targets.length > 0, 'Không có ngày nào khớp lịch đã chọn');
+  assert(targets.length <= 200, 'Tối đa 200 buổi mỗi lần tạo');
+
+  const created = [], skipped = [];
+  db.exec('BEGIN');
+  try {
+    for (const date of targets) {
+      const dup = q1('SELECT 1 AS x FROM sessions WHERE class_id=? AND date=? AND start_h=?', class_id, date, start_h);
+      if (dup) {
+        if (skip_existing) { skipped.push(date); continue; }
+        throw new HttpError(`Buổi ngày ${date} ${start_h} đã tồn tại`, 409);
+      }
+      run('INSERT INTO sessions(class_id,date,start_h,end_h,periods,note) VALUES(?,?,?,?,?,?)',
+        class_id, date, start_h, end_h, Number(periods) || 4, note || null);
+      created.push(date);
+    }
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+
+  audit(user.id, 'bulk_create_sessions', class_id,
+    `${created.length} buổi (${from} → ${to}, thứ ${wd.join(',')}), bỏ qua ${skipped.length}`);
+  return { ok: true, created: created.length, skipped: skipped.length, createdDates: created, skippedDates: skipped };
 });
 
 route('DELETE', '/api/sessions/:id', async ({ user, params }) => {
@@ -1016,10 +1202,24 @@ const server = createServer(async (req, res) => {
 process.on('uncaughtException', (e) => console.error('uncaught', e));
 process.on('unhandledRejection', (e) => console.error('unhandled', e));
 
-server.listen(PORT, HOST, () => {
+server.listen(PORT, HOST, async () => {
   console.log(`\n  ✅ Web điểm danh & chấm điểm đang chạy`);
   console.log(`  ➜  http://localhost:${PORT}`);
-  console.log(`\n  Tài khoản quản trị: admin / ${ADMIN_PASSWORD}`);
-  console.log(`  Giáo viên mẫu   : gv.anh / Gv@123456`);
-  console.log(`  Sinh viên mẫu   : CK24OT3301 / 123456\n`);
+  console.log(`\n  Giáo viên mẫu   : gv.anh / Gv@123456`);
+  console.log(`  Sinh viên mẫu   : CK24OT3301 / 123456`);
+  if (freshInstall && !ADMIN_PASSWORD_FROM_ENV) {
+    console.log(`\n  🔑 Mật khẩu quản trị khởi tạo: ${ADMIN_PASSWORD}`);
+    console.log(`     (chỉ hiển thị một lần — hãy đổi ngay sau khi đăng nhập)`);
+  }
+  if (lockedDefaultAdminBy) {
+    console.log(`  🔒 Tài khoản "admin" mặc định đã tự khoá (đã có quản trị: ${lockedDefaultAdminBy})`);
+  }
+  console.log(`  ↺  Quên mật khẩu quản trị? Chạy: node server.js --reset-admin`);
+  console.log(`  💾 Tự động sao lưu CSDL lúc ${BACKUP_HOUR}:00 hằng ngày, giữ ${BACKUP_KEEP} bản\n`);
+
+  try {
+    const f = await autoBackupIfNeeded();
+    if (f) console.log(`  💾 Đã sao lưu CSDL hôm nay: data/backups/${f}`);
+  } catch (e) { console.error('auto backup:', e.message); }
+  scheduleDailyBackup();
 });

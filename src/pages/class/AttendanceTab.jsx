@@ -53,6 +53,15 @@ export default function AttendanceTab({ data, reload }) {
     } catch (e) { toast(e.message, 'error'); }
   }
 
+  async function createSessionsBulk(body) {
+    try {
+      const r = await api('/api/sessions/bulk-create', { method: 'POST', body: { class_id: data.class.id, ...body } });
+      toast(`Đã thêm ${r.created} buổi học${r.skipped ? `, bỏ qua ${r.skipped} buổi đã có` : ''}`);
+      setOpenNew(false);
+      await reload();
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
   async function deleteSession(sess) {
     try {
       await api(`/api/sessions/${sess.id}`, { method: 'DELETE' });
@@ -92,7 +101,8 @@ export default function AttendanceTab({ data, reload }) {
           onSet={setStatus} onMarkAll={markAllPresent} onDelete={setConfirmDel} />
       )}
 
-      <AddSessionModal open={openNew} onClose={() => setOpenNew(false)} onSubmit={createSession} />
+      <AddSessionModal open={openNew} onClose={() => setOpenNew(false)}
+        onSubmit={createSession} onBulkSubmit={createSessionsBulk} existingSessions={sessions} />
       <ConfirmDialog open={Boolean(confirmDel)} title="Xoá buổi học?" danger confirmText="Xoá buổi học"
         message={confirmDel ? `Xoá buổi ngày ${formatDate(confirmDel.date)} (${confirmDel.start_h}–${confirmDel.end_h}) cùng toàn bộ điểm danh của buổi này?` : ''}
         onConfirm={() => deleteSession(confirmDel)} onClose={() => setConfirmDel(null)} />
@@ -293,29 +303,124 @@ function StatusButtons({ value, onChange }) {
   );
 }
 
-/* --------- Modal thêm buổi --------- */
-function AddSessionModal({ open, onClose, onSubmit }) {
+/* --------- Modal thêm buổi: một buổi hoặc định kỳ --------- */
+const WEEKDAY_OPTS = [
+  { value: 1, label: 'T2' }, { value: 2, label: 'T3' }, { value: 3, label: 'T4' },
+  { value: 4, label: 'T5' }, { value: 5, label: 'T6' }, { value: 6, label: 'T7' },
+  { value: 7, label: 'CN' },
+];
+
+function isoOf(d) {
+  const off = d.getTimezoneOffset();
+  return new Date(d.getTime() - off * 60000).toISOString().slice(0, 10);
+}
+
+function datesBetween(from, to, weekdays) {
+  if (!from || !to) return [];
+  const d1 = new Date(`${from}T00:00:00`);
+  const d2 = new Date(`${to}T00:00:00`);
+  if (Number.isNaN(d1.getTime()) || Number.isNaN(d2.getTime()) || d1 > d2) return [];
+  const out = [];
+  const cur = new Date(d1);
+  while (cur <= d2 && out.length <= 200) {
+    const day = cur.getDay() === 0 ? 7 : cur.getDay();
+    if (weekdays.includes(day)) out.push(isoOf(cur));
+    cur.setDate(cur.getDate() + 1);
+  }
+  return out;
+}
+
+function AddSessionModal({ open, onClose, onSubmit, onBulkSubmit, existingSessions = [] }) {
+  const [mode, setMode] = useState('single');
   const [date, setDate] = useState(todayISO());
+  const [from, setFrom] = useState(todayISO());
+  const [to, setTo] = useState(() => { const d = new Date(); d.setDate(d.getDate() + 28); return isoOf(d); });
+  const [weekdays, setWeekdays] = useState([2, 3]);
   const [startH, setStartH] = useState('07:00');
   const [endH, setEndH] = useState('11:30');
   const [periods, setPeriods] = useState(4);
+  const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
+
+  const existingDates = useMemo(
+    () => new Set(existingSessions.filter((s) => s.start_h === startH).map((s) => s.date)),
+    [existingSessions, startH],
+  );
+  const preview = useMemo(
+    () => (mode === 'recurring' ? datesBetween(from, to, weekdays) : []),
+    [mode, from, to, weekdays],
+  );
+  const freshDates = preview.filter((d) => !existingDates.has(d));
+
+  function toggleDay(v) {
+    setWeekdays((arr) => (arr.includes(v) ? arr.filter((x) => x !== v) : [...arr, v].sort((a, b) => a - b)));
+  }
+
   async function submit() {
     setBusy(true);
-    await onSubmit({ date, start_h: startH, end_h: endH, periods: Number(periods) });
-    setBusy(false);
+    try {
+      if (mode === 'single') {
+        await onSubmit({ date, start_h: startH, end_h: endH, periods: Number(periods), note: note || undefined });
+      } else {
+        await onBulkSubmit({ from, to, weekdays, start_h: startH, end_h: endH, periods: Number(periods), note: note || undefined });
+      }
+    } finally { setBusy(false); }
   }
+
+  const canSubmit = mode === 'single' ? Boolean(date) : freshDates.length > 0;
+
   return (
-    <Modal open={open} onClose={onClose} title="Thêm buổi học" description="Tạo buổi để giáo viên điểm danh sinh viên." width="sm"
+    <Modal open={open} onClose={onClose} title="Thêm buổi học"
+      description="Thêm một buổi lẻ, hoặc tạo hàng loạt theo định kỳ (chọn thứ trong tuần + khoảng ngày)." width="md"
       footer={<>
         <Button variant="outline" onClick={onClose}>Huỷ</Button>
-        <Button onClick={submit} disabled={busy || !date}>{busy ? <Loader2 className="animate-spin" /> : <CalendarPlus />} Thêm buổi</Button>
+        <Button onClick={submit} disabled={busy || !canSubmit}>
+          {busy ? <Loader2 className="animate-spin" /> : <CalendarPlus />}
+          {mode === 'single' ? 'Thêm buổi' : `Tạo ${freshDates.length} buổi`}
+        </Button>
       </>}>
-      <div className="grid grid-cols-2 gap-3">
-        <div className="col-span-2">
+
+      <Tabs value={mode} onChange={setMode} className="mb-4"
+        items={[{ value: 'single', label: 'Một buổi' }, { value: 'recurring', label: 'Định kỳ' }]} />
+
+      {mode === 'recurring' && (
+        <>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <Label required>Từ ngày</Label>
+              <Input type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
+            </div>
+            <div>
+              <Label required>Đến ngày</Label>
+              <Input type="date" value={to} onChange={(e) => setTo(e.target.value)} />
+            </div>
+          </div>
+          <div className="mt-3">
+            <Label required>Các thứ trong tuần</Label>
+            <div className="flex flex-wrap gap-1.5">
+              {WEEKDAY_OPTS.map((o) => {
+                const on = weekdays.includes(o.value);
+                return (
+                  <button key={o.value} type="button" onClick={() => toggleDay(o.value)}
+                    className={cn('h-9 w-11 rounded-lg border text-xs font-bold transition',
+                      on ? 'border-green-600 bg-green-600 text-white' : 'border-gray-200 bg-white text-gray-600 hover:border-green-300 hover:bg-green-50')}>
+                    {o.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </>
+      )}
+
+      {mode === 'single' && (
+        <div>
           <Label required>Ngày học</Label>
           <Input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
         </div>
+      )}
+
+      <div className="mt-3 grid grid-cols-3 gap-3">
         <div>
           <Label>Giờ bắt đầu</Label>
           <Input type="time" value={startH} onChange={(e) => setStartH(e.target.value)} />
@@ -329,6 +434,33 @@ function AddSessionModal({ open, onClose, onSubmit }) {
           <Input type="number" min="1" max="10" value={periods} onChange={(e) => setPeriods(e.target.value)} />
         </div>
       </div>
+
+      <div className="mt-3">
+        <Label>Ghi chú</Label>
+        <Input placeholder="VD: Thực hành tại xưởng" value={note} onChange={(e) => setNote(e.target.value)} />
+      </div>
+
+      {mode === 'recurring' && (
+        <div className="mt-4 rounded-xl border border-green-200 bg-green-50/60 p-3">
+          <p className="text-xs font-bold text-green-800">
+            Xem trước: {preview.length} ngày khớp lịch
+            {preview.length !== freshDates.length && ` • ${preview.length - freshDates.length} buổi đã có (sẽ bỏ qua)`}
+            {` • sẽ tạo ${freshDates.length} buổi`}
+          </p>
+          {freshDates.length > 0 ? (
+            <div className="mt-2 flex flex-wrap gap-1">
+              {freshDates.slice(0, 16).map((d) => (
+                <span key={d} className="rounded bg-white px-1.5 py-0.5 text-[11px] font-medium text-green-700 ring-1 ring-green-200 tabular">
+                  {formatDate(d)} <span className="text-green-500">{weekday(d)}</span>
+                </span>
+              ))}
+              {freshDates.length > 16 && <span className="px-1 py-0.5 text-[11px] text-green-700">+{freshDates.length - 16} ngày…</span>}
+            </div>
+          ) : (
+            <p className="mt-1 text-[11px] text-amber-700">Chưa có ngày mới nào — hãy chọn thêm thứ hoặc mở rộng khoảng ngày.</p>
+          )}
+        </div>
+      )}
     </Modal>
   );
 }
