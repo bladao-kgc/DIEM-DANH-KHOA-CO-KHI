@@ -94,9 +94,10 @@ function ClassDetail({ cur, maxPct, codes }) {
               <p className="text-xs text-gray-600">Đã vắng <b>{stats.absences}</b> / {stats.totalSessions} buổi ({stats.absentPercent}%) — giới hạn tối đa {maxPct}%</p>
               <ProgressBar value={(stats.absentPercent / maxPct) * 100} tone={tone} className="mt-2 max-w-md" />
             </div>
-            <div className="grid grid-cols-3 gap-4 text-center">
+            <div className="grid grid-cols-2 gap-3 text-center sm:grid-cols-4 sm:gap-4">
               <Metric label="Vắng" value={stats.absent} tone="bad" />
               <Metric label="Có phép" value={stats.absentPerm} tone="warn" />
+              <Metric label="Trễ" value={stats.late ?? 0} tone="warn" />
               <Metric label="Miễn" value={stats.exempt} tone="gray" />
             </div>
           </div>

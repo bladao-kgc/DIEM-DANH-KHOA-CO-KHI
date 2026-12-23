@@ -106,7 +106,7 @@ CREATE TABLE IF NOT EXISTS records (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
-  status     TEXT NOT NULL CHECK (status IN ('present','V','P','exempt')),
+  status     TEXT NOT NULL CHECK (status IN ('present','V','P','exempt','late')),
   note       TEXT,
   updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
   UNIQUE (session_id, student_id)
@@ -163,6 +163,38 @@ function run(sql, ...a) { return db.prepare(sql).run(...a); }
 const round1 = (n) => Math.round(n * 10) / 10;
 const round2 = (n) => Math.round(n * 100) / 100;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/* Nâng cấp CSDL cũ: bổ sung trạng thái điểm danh "late" (đi trễ) */
+function migrateRecordsStatus() {
+  const row = q1("SELECT sql FROM sqlite_master WHERE type='table' AND name='records'");
+  if (!row || String(row.sql).includes("'late'")) return;
+  db.exec('PRAGMA foreign_keys = OFF');
+  db.exec('BEGIN');
+  try {
+    db.exec(`CREATE TABLE records_new (
+      id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      status     TEXT NOT NULL CHECK (status IN ('present','V','P','exempt','late')),
+      note       TEXT,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+      UNIQUE (session_id, student_id)
+    )`);
+    db.exec(`INSERT INTO records_new(id,session_id,student_id,status,note,updated_at)
+             SELECT id,session_id,student_id,status,note,updated_at FROM records`);
+    db.exec('DROP TABLE records');
+    db.exec('ALTER TABLE records_new RENAME TO records');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_records_session ON records(session_id)');
+    db.exec('COMMIT');
+    console.log('  ⚙️  Đã nâng cấp bảng điểm danh (thêm trạng thái "Trễ")');
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
+  }
+}
+migrateRecordsStatus();
 
 /* ------------------------------ Auth ------------------------------ */
 function hashPassword(pw) {
@@ -268,12 +300,13 @@ function studentClassStats(classId, studentId) {
   const recs = qa('SELECT r.session_id, r.status FROM records r JOIN sessions s ON s.id=r.session_id WHERE s.class_id=? AND r.student_id=?', classId, studentId);
   const recMap = new Map(recs.map((r) => [r.session_id, r.status]));
   const total = sessions.length;
-  let absent = 0, absentNoPerm = 0, absentPerm = 0, exempt = 0;
+  let absent = 0, absentNoPerm = 0, absentPerm = 0, exempt = 0, late = 0;
   for (const s of sessions) {
     const st = recMap.get(s.id) || 'present';
     if (st === 'V') { absent++; absentNoPerm++; }
     else if (st === 'P') { absent++; absentPerm++; }
     else if (st === 'exempt') exempt++;
+    else if (st === 'late') late++;
   }
   const ded = qa('SELECT type, SUM(amount) AS sum, COUNT(*) AS cnt FROM deductions WHERE class_id=? AND student_id=? GROUP BY type', classId, studentId);
   const dedMap = {};
@@ -285,6 +318,7 @@ function studentClassStats(classId, studentId) {
     absent: absentNoPerm,
     absentPerm,
     exempt,
+    late,
     absentPercent: total ? round1((absent / total) * 100) : 0,
     deductions: dedMap,
     penalty,
@@ -370,6 +404,7 @@ async function restoreBackup(file) {
   for (const ext of ['-wal', '-shm']) await unlink(DB_PATH + ext).catch(() => {});
   await copyFile(src, DB_PATH);
   openDatabase();
+  migrateRecordsStatus();
   jwtSecret = randomBytes(48).toString('hex');
   run("INSERT OR REPLACE INTO config(key,value) VALUES('jwt_secret',?)", jwtSecret);
   audit(null, 'restore_backup', safeName, `Bản an toàn trước khôi phục: ${safety.file}`);
@@ -839,7 +874,7 @@ route('PUT', '/api/sessions/:id/status', async ({ user, params, body }) => {
   assert(canAccessClass(user, sess.class_id), 'Không có quyền', 403);
   const { student_id, status, note } = body || {};
   assert(q1('SELECT 1 AS x FROM enrollments WHERE class_id=? AND student_id=?', sess.class_id, student_id), 'Sinh viên không thuộc lớp');
-  assert(['present', 'V', 'P', 'exempt'].includes(status), 'Trạng thái không hợp lệ');
+  assert(['present', 'V', 'P', 'exempt', 'late'].includes(status), 'Trạng thái không hợp lệ');
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
   run(`INSERT INTO records(session_id,student_id,status,note,updated_at) VALUES(?,?,?,?,?)
        ON CONFLICT(session_id,student_id) DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at`,
@@ -852,7 +887,7 @@ route('PUT', '/api/sessions/:id/bulk', async ({ user, params, body }) => {
   assert(sess, 'Không tìm thấy buổi học');
   assert(canAccessClass(user, sess.class_id), 'Không có quyền', 403);
   const items = body.items || [];
-  const valid = ['present', 'V', 'P', 'exempt'];
+  const valid = ['present', 'V', 'P', 'exempt', 'late'];
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
   const upd = db.prepare(`INSERT INTO records(session_id,student_id,status,note,updated_at) VALUES(?,?,?,?,?)
        ON CONFLICT(session_id,student_id) DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at`);
@@ -1093,10 +1128,10 @@ route('GET', '/api/classes/:id/export', async ({ user, params }) => {
   assert(cls, 'Không có quyền', 403);
   const students = qa(`SELECT s.id,s.full_name FROM students s JOIN enrollments e ON e.student_id=s.id WHERE e.class_id=? ORDER BY s.id`, params.id);
   const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const lines = [['Mã SV', 'Họ tên', 'Số buổi vắng', '% vắng', 'Điểm tác phong'].map(esc).join(',')];
+  const lines = [['Mã SV', 'Họ tên', 'Số buổi vắng', 'Số buổi trễ', '% vắng', 'Điểm tác phong'].map(esc).join(',')];
   for (const st of students) {
     const s = studentClassStats(params.id, st.id);
-    lines.push([st.id, st.full_name, s.absences, s.absentPercent + '%', s.conduct].map(esc).join(','));
+    lines.push([st.id, st.full_name, s.absences, s.late, s.absentPercent + '%', s.conduct].map(esc).join(','));
   }
   return { csv: '\uFEFF' + lines.join('\r\n'), filename: `DiemDanh_${cls.id}.csv` };
 });

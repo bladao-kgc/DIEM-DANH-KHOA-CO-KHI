@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
-import { Plus, CheckCheck, Trash2, Loader2, CalendarPlus, Download } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Plus, CheckCheck, Trash2, Loader2, CalendarPlus, Download, Check } from 'lucide-react';
 import { api, downloadCSV } from '@/lib/api';
 import { cn, formatDate, todayISO, weekday } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -95,7 +96,8 @@ export default function AttendanceTab({ data, reload }) {
       {sessions.length === 0 ? (
         <Card><EmptyState icon={CalendarPlus} title="Chưa có buổi học nào">Bấm “Thêm buổi” để tạo buổi đầu tiên và bắt đầu điểm danh.</EmptyState></Card>
       ) : view === 'matrix' ? (
-        <MatrixView sessions={sessions} students={visible} recMap={recMap} stats={stats} maxPct={maxPct} onDelete={setConfirmDel} />
+        <MatrixView sessions={sessions} students={visible} recMap={recMap} stats={stats} maxPct={maxPct}
+          onDelete={setConfirmDel} onSet={setStatus} />
       ) : (
         <BySessionView sessions={sessions} students={students} recMap={recMap} stats={stats} maxPct={maxPct}
           onSet={setStatus} onMarkAll={markAllPresent} onDelete={setConfirmDel} />
@@ -111,8 +113,64 @@ export default function AttendanceTab({ data, reload }) {
 }
 
 /* --------- Ma trận: hàng = sinh viên, cột = buổi --------- */
-function MatrixView({ sessions, students, recMap, stats, maxPct, onDelete }) {
+const STATUS_OPTIONS = [
+  { key: 'present', label: 'Có mặt', dot: 'bg-green-500' },
+  { key: 'V', label: 'Vắng (không phép)', dot: 'bg-red-500' },
+  { key: 'P', label: 'Có phép', dot: 'bg-amber-400' },
+  { key: 'late', label: 'Trễ', dot: 'bg-orange-500' },
+  { key: 'exempt', label: 'Miễn', dot: 'bg-slate-500' },
+];
+
+function MatrixView({ sessions, students, recMap, stats, maxPct, onDelete, onSet }) {
   const [hoverId, setHoverId] = useState(null);
+  const [menu, setMenu] = useState(null); // { sess, st, left, top }
+  const openTimer = useRef(null);
+  const closeTimer = useRef(null);
+
+  const cancelTimers = () => {
+    clearTimeout(openTimer.current);
+    clearTimeout(closeTimer.current);
+  };
+
+  const placeMenu = (el) => {
+    const r = el.getBoundingClientRect();
+    const W = 176, H = 236;
+    const left = Math.min(Math.max(8, r.left + r.width / 2 - W / 2), window.innerWidth - W - 8);
+    const top = r.bottom + H > window.innerHeight ? Math.max(8, r.top - H - 4) : r.bottom + 4;
+    return { left, top };
+  };
+
+  const openFor = (sess, st, el) => {
+    cancelTimers();
+    setMenu({ sess, st, ...placeMenu(el) });
+  };
+  const scheduleOpen = (sess, st, el) => {
+    cancelTimers();
+    openTimer.current = setTimeout(() => setMenu((cur) => (
+      cur && cur.sess.id === sess.id && cur.st.id === st.id ? cur : { sess, st, ...placeMenu(el) }
+    )), 160);
+  };
+  const scheduleClose = () => {
+    cancelTimers();
+    closeTimer.current = setTimeout(() => setMenu(null), 200);
+  };
+
+  useEffect(() => {
+    if (!menu) return;
+    const close = () => setMenu(null);
+    const onKey = (e) => { if (e.key === 'Escape') close(); };
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [menu]);
+
+  useEffect(() => () => cancelTimers(), []);
+
   return (
     <Card className="overflow-hidden">
       <div className="scrollbar-thin max-h-[65vh] overflow-auto">
@@ -152,9 +210,19 @@ function MatrixView({ sessions, students, recMap, stats, maxPct, onDelete }) {
                   </td>
                   {sessions.map((sess) => {
                     const r = recMap.get(`${sess.id}:${st.id}`);
+                    const status = r?.status || 'present';
+                    const isOpen = menu?.sess.id === sess.id && menu?.st.id === st.id;
                     return (
-                      <td key={sess.id} className="border-b border-l border-gray-100 p-0 text-center" title={r?.note || ''}>
-                        <CellMark status={r?.status || 'present'} />
+                      <td key={sess.id} className="border-b border-l border-gray-100 p-0 text-center" title={r?.note || ''}
+                        onMouseEnter={(e) => scheduleOpen(sess, st, e.currentTarget)}
+                        onMouseLeave={scheduleClose}>
+                        <button type="button"
+                          onClick={(e) => openFor(sess, st, e.currentTarget)}
+                          className={cn('block w-full cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-green-500',
+                            isOpen && 'ring-2 ring-inset ring-green-500')}
+                          aria-label={`${st.full_name} · ${formatDate(sess.date)} · ${STATUS_TEXT[status] || status}`}>
+                          <CellMark status={status} />
+                        </button>
                       </td>
                     );
                   })}
@@ -179,21 +247,51 @@ function MatrixView({ sessions, students, recMap, stats, maxPct, onDelete }) {
           </tbody>
         </table>
       </div>
+
+      {menu && createPortal(
+        <div
+          className="fixed z-[100] w-[176px] overflow-hidden rounded-xl border border-gray-200 bg-white p-1 shadow-xl shadow-black/10"
+          style={{ left: menu.left, top: menu.top }}
+          onMouseEnter={cancelTimers}
+          onMouseLeave={scheduleClose}>
+          <p className="truncate px-2 pb-1 pt-1 text-[10px] font-bold text-gray-400">
+            {formatDate(menu.sess.date)} · {menu.st.full_name}
+          </p>
+          {STATUS_OPTIONS.map((o) => {
+            const cur = (recMap.get(`${menu.sess.id}:${menu.st.id}`)?.status) || 'present';
+            const on = cur === o.key;
+            return (
+              <button key={o.key} type="button"
+                onClick={() => { onSet?.(menu.sess, menu.st, o.key); setMenu(null); }}
+                className={cn('flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs font-semibold transition-colors',
+                  on ? 'bg-green-50 text-green-800' : 'text-gray-600 hover:bg-green-50')}>
+                <span className={cn('size-2.5 rounded-sm', o.dot)} />
+                <span className="flex-1">{o.label}</span>
+                {on && <Check className="size-3.5" />}
+              </button>
+            );
+          })}
+        </div>, document.body)}
+
       <div className="flex flex-wrap items-center gap-3 border-t border-gray-100 px-4 py-2.5 text-[11px] text-gray-500">
         <Legend cls="bg-green-500" label="Có mặt (·)" />
         <Legend cls="bg-red-500" label="Vắng (V)" />
         <Legend cls="bg-amber-400" label="Có phép (P)" />
+        <Legend cls="bg-orange-500" label="Trễ (T)" />
         <Legend cls="bg-slate-500" label="Miễn (M)" />
-        <span className="ml-auto">Đỏ: vượt {maxPct}% vắng · Vàng: sắp vượt</span>
+        <span className="ml-auto">Rê chuột vào ô để chọn nhanh trạng thái · Đỏ: vượt {maxPct}% vắng</span>
       </div>
     </Card>
   );
 }
 
+const STATUS_TEXT = { present: 'Có mặt', V: 'Vắng', P: 'Có phép', late: 'Trễ', exempt: 'Miễn' };
+
 const CellMark = ({ status }) => {
   const base = 'grid h-8 w-full place-items-center text-[11px] font-bold';
   if (status === 'V') return <div className={cn(base, 'bg-red-500 text-white')}>V</div>;
   if (status === 'P') return <div className={cn(base, 'bg-amber-400 text-black')}>P</div>;
+  if (status === 'late') return <div className={cn(base, 'bg-orange-500 text-white')}>T</div>;
   if (status === 'exempt') return <div className={cn(base, 'bg-slate-500 text-white')}>M</div>;
   return <div className={cn(base, 'text-green-500')}>·</div>;
 };
@@ -289,6 +387,7 @@ function StatusButtons({ value, onChange }) {
     { k: 'present', t: 'Có mặt', on: 'bg-green-600 text-white' },
     { k: 'V', t: 'Vắng', on: 'bg-red-600 text-white' },
     { k: 'P', t: 'Có phép', on: 'bg-amber-400 text-black' },
+    { k: 'late', t: 'Trễ', on: 'bg-orange-500 text-white' },
     { k: 'exempt', t: 'Miễn', on: 'bg-slate-600 text-white' },
   ];
   return (

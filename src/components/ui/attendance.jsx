@@ -4,6 +4,7 @@ const STATES = [
   { key: 'present', label: 'Có mặt', short: 'C', title: 'Có mặt (đủ tiết)', cls: 'data-[on=true]:bg-green-600 data-[on=true]:text-white' },
   { key: 'V', label: 'Vắng', short: 'V', title: 'Vắng không phép (-1.0)', cls: 'data-[on=true]:bg-red-600 data-[on=true]:text-white' },
   { key: 'P', label: 'Có phép', short: 'P', title: 'Vắng có phép (-0.5)', cls: 'data-[on=true]:bg-amber-400 data-[on=true]:text-black' },
+  { key: 'late', label: 'Trễ', short: 'T', title: 'Đi trễ', cls: 'data-[on=true]:bg-orange-500 data-[on=true]:text-white' },
   { key: 'exempt', label: 'Miễn', short: 'M', title: 'Miễn điểm danh', cls: 'data-[on=true]:bg-slate-600 data-[on=true]:text-white' },
 ];
 
@@ -34,7 +35,7 @@ export const STATE_LABEL = Object.fromEntries(STATES.map((s) => [s.key, s.label]
 
 export function statusBadgeTone(status) {
   if (status === 'V') return 'bad';
-  if (status === 'P') return 'warn';
+  if (status === 'P' || status === 'late') return 'warn';
   if (status === 'exempt') return 'gray';
   return 'ok';
 }
@@ -45,6 +46,7 @@ export function StatusChip({ status, className }) {
     present: { label: 'Có mặt', cls: 'bg-green-50 text-green-700 ring-green-200', dot: 'bg-green-500' },
     V: { label: 'Vắng', cls: 'bg-red-50 text-red-700 ring-red-200', dot: 'bg-red-500' },
     P: { label: 'Có phép', cls: 'bg-amber-50 text-amber-700 ring-amber-200', dot: 'bg-amber-500' },
+    late: { label: 'Trễ', cls: 'bg-orange-50 text-orange-700 ring-orange-200', dot: 'bg-orange-500' },
     exempt: { label: 'Miễn', cls: 'bg-slate-50 text-slate-600 ring-slate-200', dot: 'bg-slate-400' },
   }[status] || { label: status, cls: 'bg-gray-50 text-gray-600 ring-gray-200', dot: 'bg-gray-400' };
   return (
