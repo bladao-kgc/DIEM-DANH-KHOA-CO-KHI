@@ -1758,6 +1758,10 @@ const server = createServer(async (req, res) => {
   res.end(content);
 });
 
+/* Giữ kết nối keep-alive lâu hơn proxy/trình duyệt để tránh ECONNRESET/502 khi kết nối rảnh */
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+
 process.on('uncaughtException', (e) => console.error('uncaught', e));
 process.on('unhandledRejection', (e) => console.error('unhandled', e));
 
