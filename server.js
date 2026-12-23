@@ -21,8 +21,10 @@ const COOKIE = 'khdd_token';
 const TOKEN_TTL = 1000 * 60 * 60 * 12; // 12 giờ
 const MAX_BODY = 1024 * 1024;
 const ADMIN_PASSWORD_FROM_ENV = process.env.ADMIN_PASSWORD || '';
-/* Không dùng mật khẩu mặc định công khai: nếu chưa cấu hình thì sinh ngẫu nhiên */
+/* Không dùng mật khẩu mặc định công khai cho quản trị: nếu chưa cấu hình thì sinh ngẫu nhiên */
 const ADMIN_PASSWORD = ADMIN_PASSWORD_FROM_ENV || randomBytes(12).toString('base64url');
+/* Tài khoản giáo viên mẫu chỉ tạo khi CSDL mới; đặt TEACHER_PASSWORD trong .env để đổi */
+const TEACHER_PASSWORD = process.env.TEACHER_PASSWORD || 'Blad@123';
 
 /* Mã loại điểm (+) / trừ (-) */
 const CODES = {
@@ -196,6 +198,33 @@ function migrateRecordsStatus() {
 }
 migrateRecordsStatus();
 
+/* Nâng cấp CSDL cũ: bổ sung các cột tự điểm danh GPS cho sessions và records */
+function ensureColumn(table, column, definition) {
+  const cols = qa(`PRAGMA table_info(${table})`);
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+function migrateCheckinGps() {
+  ensureColumn('sessions', 'checkin_open', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('sessions', 'checkin_opened_at', 'TEXT');
+  ensureColumn('sessions', 'checkin_closed_at', 'TEXT');
+  ensureColumn('sessions', 'checkin_radius_m', 'INTEGER NOT NULL DEFAULT 1000');
+  ensureColumn('sessions', 'teacher_lat', 'REAL');
+  ensureColumn('sessions', 'teacher_lng', 'REAL');
+  ensureColumn('sessions', 'teacher_accuracy', 'REAL');
+  ensureColumn('sessions', 'teacher_loc_updated_at', 'TEXT');
+  ensureColumn('sessions', 'teacher_id_opened', 'INTEGER');
+
+  ensureColumn('records', 'source', "TEXT NOT NULL DEFAULT 'teacher'");
+  ensureColumn('records', 'student_lat', 'REAL');
+  ensureColumn('records', 'student_lng', 'REAL');
+  ensureColumn('records', 'student_accuracy', 'REAL');
+  ensureColumn('records', 'distance_m', 'REAL');
+  ensureColumn('records', 'checkin_at', 'TEXT');
+}
+migrateCheckinGps();
+
 /* ------------------------------ Auth ------------------------------ */
 function hashPassword(pw) {
   const salt = randomBytes(16).toString('hex');
@@ -221,6 +250,7 @@ function loadJwtSecret() {
 let jwtSecret = loadJwtSecret();
 
 const STUDENT_HASH = hashPassword(process.env.STUDENT_PASSWORD || '123456');
+const TEACHER_HASH = hashPassword(TEACHER_PASSWORD);
 const ADMIN_HASH = hashPassword(ADMIN_PASSWORD);
 
 function signToken(payload) {
@@ -294,10 +324,83 @@ function examTypesConfig() {
   ];
 }
 
+/* Tìm sinh viên theo mã SV (không phân biệt hoa/thường để luôn gộp về cùng 1 tài khoản) */
+function findStudentById(rawId) {
+  const sid = String(rawId || '').trim();
+  if (!sid) return null;
+  return q1('SELECT * FROM students WHERE id=? COLLATE NOCASE', sid);
+}
+
+/* Ngày hôm nay theo múi giờ Việt Nam (YYYY-MM-DD) */
+function todayVN() {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+/* Thời gian hiện tại theo múi giờ Việt Nam */
+function nowVN() {
+  const d = new Date();
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+      hour12: false,
+    }).formatToParts(d);
+    const get = (t) => parts.find((p) => p.type === t)?.value || '00';
+    const hh = get('hour') === '24' ? '00' : get('hour');
+    const mm = get('minute');
+    const ss = get('second');
+    const date = `${get('year')}-${get('month')}-${get('day')}`;
+    const time = `${hh}:${mm}`;
+    return { date, time, minutes: Number(hh) * 60 + Number(mm), iso: `${date} ${hh}:${mm}:${ss}` };
+  } catch {
+    const iso = d.toISOString();
+    const date = iso.slice(0, 10);
+    const time = iso.slice(11, 16);
+    const [hh, mm] = time.split(':').map(Number);
+    return { date, time, minutes: hh * 60 + mm, iso: `${date} ${iso.slice(11, 19)}` };
+  }
+}
+
+function parseHHMM(str) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(str || '').trim());
+  if (!m) return null;
+  const hh = Number(m[1]), mm = Number(m[2]);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+  return hh * 60 + mm;
+}
+
+const CHECKIN_RADIUS_DEFAULT = 1000; // 1 KM
+const REMINDER_LEAD_MIN = 10; // Nhắc GV trước giờ học 10 phút
+
+function validCoords(lat, lng) {
+  const la = Number(lat), ln = Number(lng);
+  return Number.isFinite(la) && Number.isFinite(ln) && la >= -90 && la <= 90 && ln >= -180 && ln <= 180;
+}
+
+function haversineMeters(lat1, lng1, lat2, lng2) {
+  const R = 6371000;
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a = Math.sin(dLat / 2) ** 2
+    + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+}
+
 /* Tính điểm tác phong cho 1 SV trong 1 lớp */
-function studentClassStats(classId, studentId) {
-  const sessions = qa('SELECT id FROM sessions WHERE class_id=?', classId);
-  const recs = qa('SELECT r.session_id, r.status FROM records r JOIN sessions s ON s.id=r.session_id WHERE s.class_id=? AND r.student_id=?', classId, studentId);
+function studentClassStats(classId, studentId, opts = {}) {
+  const upToDate = opts.upToDate || null;
+  const sessions = upToDate
+    ? qa('SELECT id FROM sessions WHERE class_id=? AND date<=?', classId, upToDate)
+    : qa('SELECT id FROM sessions WHERE class_id=?', classId);
+  const recs = upToDate
+    ? qa('SELECT r.session_id, r.status FROM records r JOIN sessions s ON s.id=r.session_id WHERE s.class_id=? AND r.student_id=? AND s.date<=?', classId, studentId, upToDate)
+    : qa('SELECT r.session_id, r.status FROM records r JOIN sessions s ON s.id=r.session_id WHERE s.class_id=? AND r.student_id=?', classId, studentId);
   const recMap = new Map(recs.map((r) => [r.session_id, r.status]));
   const total = sessions.length;
   let absent = 0, absentNoPerm = 0, absentPerm = 0, exempt = 0, late = 0;
@@ -308,7 +411,12 @@ function studentClassStats(classId, studentId) {
     else if (st === 'exempt') exempt++;
     else if (st === 'late') late++;
   }
-  const ded = qa('SELECT type, SUM(amount) AS sum, COUNT(*) AS cnt FROM deductions WHERE class_id=? AND student_id=? GROUP BY type', classId, studentId);
+  const ded = upToDate
+    ? qa(`SELECT d.type, SUM(d.amount) AS sum, COUNT(*) AS cnt
+          FROM deductions d LEFT JOIN sessions s ON s.id=d.session_id
+          WHERE d.class_id=? AND d.student_id=? AND (s.date IS NULL OR s.date<=?)
+          GROUP BY d.type`, classId, studentId, upToDate)
+    : qa('SELECT type, SUM(amount) AS sum, COUNT(*) AS cnt FROM deductions WHERE class_id=? AND student_id=? GROUP BY type', classId, studentId);
   const dedMap = {};
   for (const d of ded) dedMap[d.type] = { sum: round1(d.sum || 0), cnt: d.cnt };
   const penalty = round1(ded.reduce((a, d) => a + (d.sum || 0), 0));
@@ -328,6 +436,7 @@ function studentClassStats(classId, studentId) {
 
 function attendancePolicyStatus(stats, maxPct) {
   if (!maxPct) return { level: 'ok', label: 'Theo dõi' };
+  if (!stats.totalSessions) return { level: 'ok', label: 'Chưa có buổi học' };
   const ratio = stats.absences / stats.totalSessions;
   const limit = maxPct / 100;
   if (ratio >= limit) return { level: 'bad', label: 'Vượt quá - Không đủ điều kiện thi' };
@@ -405,6 +514,7 @@ async function restoreBackup(file) {
   await copyFile(src, DB_PATH);
   openDatabase();
   migrateRecordsStatus();
+  migrateCheckinGps();
   jwtSecret = randomBytes(48).toString('hex');
   run("INSERT OR REPLACE INTO config(key,value) VALUES('jwt_secret',?)", jwtSecret);
   audit(null, 'restore_backup', safeName, `Bản an toàn trước khôi phục: ${safety.file}`);
@@ -412,14 +522,14 @@ async function restoreBackup(file) {
 }
 
 /* --------------------------- Init data --------------------------- */
-const DEFAULT_ADMIN = 'admin';
+const DEFAULT_ADMIN = 'Admin';
 const DEFAULT_ADMIN_KNOWN = 'Admin@123'; // mật khẩu công khai cũ → phải khoá
 let freshInstall = false;
 
 {
   const has = q1('SELECT COUNT(*) AS n FROM users');
   if (!has || has.n === 0) {
-    seedDatabase(db, { ADMIN_HASH, STUDENT_HASH });
+    seedDatabase(db, { ADMIN_HASH, TEACHER_HASH });
     freshInstall = true;
   } else if (!q1("SELECT 1 AS x FROM users WHERE role='admin'")) {
     // đảm bảo luôn có tài khoản quản trị
@@ -505,8 +615,9 @@ route('GET', '/api/student/overview', async ({ user }) => {
   const classes = qa(`SELECT c.*, u.full_name AS teacher FROM classes c
      LEFT JOIN users u ON u.id=c.teacher_id
      JOIN enrollments e ON e.class_id=c.id WHERE e.student_id=? ORDER BY c.id`, user.student_id);
+  const today = todayVN();
   const rows = classes.map((c) => {
-    const stats = studentClassStats(c.id, user.student_id);
+    const stats = studentClassStats(c.id, user.student_id, { upToDate: today });
     const policy = attendancePolicyStatus(stats, maxPct);
     const exams = qa('SELECT id,code,name,max_score,exam_type,weight,exam_date FROM exams WHERE class_id=? ORDER BY sort_order,id', c.id);
     const scores = qa('SELECT exam_id,score,note FROM exam_scores WHERE student_id=?', user.student_id);
@@ -520,15 +631,102 @@ route('GET', '/api/student/overview', async ({ user }) => {
       weightTotal += w;
     }
     const subjectScore = weightTotal ? round2(weightedSum / weightTotal) : null;
-    const sessionRows = qa(`SELECT s.id,s.date,s.start_h,s.end_h,s.periods, COALESCE(r.status,'present') AS status, r.note, r.updated_at
+    const sessionRows = qa(`SELECT s.id,s.date,s.start_h,s.end_h,s.periods,
+        s.checkin_open,s.checkin_opened_at,s.checkin_radius_m,
+        s.teacher_lat,s.teacher_lng,s.teacher_accuracy,s.teacher_loc_updated_at,
+        COALESCE(r.status,'present') AS status, r.note, r.updated_at,
+        r.source, r.distance_m, r.checkin_at, r.student_lat, r.student_lng
         FROM sessions s LEFT JOIN records r ON r.session_id=s.id AND r.student_id=?
-        WHERE s.class_id=? ORDER BY s.date, s.start_h`, user.student_id, c.id);
+        WHERE s.class_id=? AND s.date<=? ORDER BY s.date, s.start_h`, user.student_id, c.id, today);
+    const checkinSessions = qa(`SELECT s.id,s.class_id,s.date,s.start_h,s.end_h,s.periods,s.note,
+        s.checkin_open,s.checkin_opened_at,s.checkin_closed_at,s.checkin_radius_m,
+        s.teacher_lat,s.teacher_lng,s.teacher_accuracy,s.teacher_loc_updated_at,
+        r.status AS record_status, r.source, r.distance_m, r.checkin_at, r.student_lat, r.student_lng, r.student_accuracy
+        FROM sessions s LEFT JOIN records r ON r.session_id=s.id AND r.student_id=?
+        WHERE s.class_id=? AND (s.checkin_open=1 OR s.date=?)
+        ORDER BY s.checkin_open DESC, s.date DESC, s.start_h ASC`, user.student_id, c.id, today);
     const ded = qa(`SELECT d.id,d.type,d.amount,d.note,d.created_at,s.date AS session_date
         FROM deductions d LEFT JOIN sessions s ON s.id=d.session_id
-        WHERE d.class_id=? AND d.student_id=? ORDER BY d.created_at DESC`, c.id, user.student_id);
-    return { class: c, stats, policy, exams: examRows, subjectScore, sessions: sessionRows, deductions: ded };
+        WHERE d.class_id=? AND d.student_id=? AND (s.date IS NULL OR s.date<=?) ORDER BY d.created_at DESC`, c.id, user.student_id, today);
+    return { class: c, stats, policy, exams: examRows, subjectScore, sessions: sessionRows, checkinSessions, deductions: ded };
   });
-  return { student, classes: rows, maxPct, codes: CODES, examTypes: examTypesConfig() };
+  return { student, classes: rows, maxPct, codes: CODES, examTypes: examTypesConfig(), today };
+});
+
+/* --- Sinh viên tự điểm danh GPS --- */
+route('POST', '/api/student/checkin', async ({ user, body }) => {
+  assert(user.role === 'student', 'Chỉ sinh viên mới dùng mục tự điểm danh', 403);
+  const sessionId = Number(body?.session_id);
+  assert(Number.isInteger(sessionId) && sessionId > 0, 'Thiếu thông tin buổi học');
+  const sess = q1('SELECT s.*, c.name AS class_name FROM sessions s JOIN classes c ON c.id=s.class_id WHERE s.id=?', sessionId);
+  assert(sess, 'Không tìm thấy buổi học', 404);
+  const enrolled = q1('SELECT 1 AS x FROM enrollments WHERE class_id=? AND student_id=?', sess.class_id, user.student_id);
+  assert(enrolled, 'Bạn không thuộc lớp học phần này', 403);
+  assert(Number(sess.checkin_open) === 1, 'Giáo viên chưa mở hoặc đã đóng tự điểm danh cho buổi học này', 400);
+  assert(validCoords(sess.teacher_lat, sess.teacher_lng), 'Giáo viên chưa định vị GPS cho buổi học này. Vui lòng báo giáo viên cập nhật vị trí.', 400);
+  assert(validCoords(body?.lat, body?.lng), 'Không lấy được toạ độ GPS hợp lệ từ thiết bị của bạn. Vui lòng bật định vị GPS và thử lại.', 400);
+
+  const sLat = Number(body.lat);
+  const sLng = Number(body.lng);
+  const sAcc = Number.isFinite(Number(body.accuracy)) && Number(body.accuracy) >= 0 ? Math.round(Number(body.accuracy)) : null;
+  const radiusM = Number(sess.checkin_radius_m) > 0 ? Number(sess.checkin_radius_m) : CHECKIN_RADIUS_DEFAULT;
+  const distanceM = haversineMeters(Number(sess.teacher_lat), Number(sess.teacher_lng), sLat, sLng);
+
+  if (distanceM > radiusM) {
+    const distKm = (distanceM / 1000).toFixed(2).replace('.', ',');
+    const limKm = (radiusM / 1000).toFixed(2).replace('.', ',');
+    throw new HttpError(
+      `Bạn đang ở cách vị trí giáo viên ${distanceM >= 1000 ? `${distKm} km` : `${distanceM} m`} (vượt quá bán kính cho phép ${limKm} km). Vui lòng di chuyển lại gần lớp học và thử lại.`,
+      403,
+    );
+  }
+
+  const existing = q1('SELECT * FROM records WHERE session_id=? AND student_id=?', sess.id, user.student_id);
+  if (existing && existing.source === 'self') {
+    return {
+      ok: true,
+      already: true,
+      status: existing.status,
+      distance_m: existing.distance_m ?? distanceM,
+      radius_m: radiusM,
+      checkin_at: existing.checkin_at || existing.updated_at,
+      message: 'Bạn đã tự điểm danh buổi học này trước đó.',
+    };
+  }
+  if (existing) {
+    // Giáo viên đã điểm danh buổi này → không cho SV tự ghi đè trạng thái của GV
+    throw new HttpError('Buổi học này đã được giáo viên điểm danh. Vui lòng liên hệ giáo viên nếu cần điều chỉnh.', 409);
+  }
+
+  const now = nowVN();
+  const note = `Tự điểm danh GPS (cách GV ${distanceM} m${sAcc != null ? `, ±${sAcc}m` : ''})`;
+  run(`INSERT INTO records(session_id,student_id,status,note,updated_at,source,student_lat,student_lng,student_accuracy,distance_m,checkin_at)
+       VALUES(?,?,'present',?,?, 'self',?,?,?,?,?)
+       ON CONFLICT(session_id,student_id) DO UPDATE SET
+         status='present',
+         note=excluded.note,
+         updated_at=excluded.updated_at,
+         source='self',
+         student_lat=excluded.student_lat,
+         student_lng=excluded.student_lng,
+         student_accuracy=excluded.student_accuracy,
+         distance_m=excluded.distance_m,
+         checkin_at=excluded.checkin_at`,
+    sess.id, user.student_id, note, now.iso, sLat, sLng, sAcc, distanceM, now.iso);
+
+  audit(user.id, 'student_self_checkin', `${sess.class_id} #${sess.id}`, `${user.student_id} cách GV ${distanceM}m/${radiusM}m`);
+  return {
+    ok: true,
+    already: false,
+    status: 'present',
+    distance_m: distanceM,
+    radius_m: radiusM,
+    checkin_at: now.iso,
+    student_lat: sLat,
+    student_lng: sLng,
+    teacher_lat: sess.teacher_lat,
+    teacher_lng: sess.teacher_lng,
+  };
 });
 
 /* --- Admin --- */
@@ -537,11 +735,16 @@ route('GET', '/api/admin/accounts', async ({ user, query }) => {
   const role = ['admin', 'teacher', 'student'].includes(query.role) ? query.role : null;
   const rows = qa(`SELECT u.id,u.username,u.full_name,u.role,u.student_id,u.status,u.created_at,
       (SELECT COUNT(*) FROM classes c WHERE c.teacher_id=u.id) AS class_count,
-      (SELECT COUNT(*) FROM enrollments e WHERE e.student_id=u.student_id) AS enroll_count
+      (SELECT COUNT(*) FROM enrollments e WHERE e.student_id=u.student_id) AS enroll_count,
+      (SELECT GROUP_CONCAT(e.class_id, ',') FROM enrollments e WHERE e.student_id=u.student_id) AS class_ids
       FROM users u ${role ? 'WHERE u.role=?' : ''} ORDER BY CASE u.role WHEN 'admin' THEN 0 WHEN 'teacher' THEN 1 ELSE 2 END, u.id`,
-    ...(role ? [role] : []));
+    ...(role ? [role] : [])).map((r) => ({
+      ...r,
+      class_ids: r.class_ids ? String(r.class_ids).split(',').filter(Boolean) : [],
+    }));
   const counts = Object.fromEntries(qa(`SELECT role, COUNT(*) AS n FROM users GROUP BY role`).map((r) => [r.role, r.n]));
-  return { rows, counts };
+  const classes = qa('SELECT id, name FROM classes ORDER BY id');
+  return { rows, counts, classes };
 });
 
 route('PUT', '/api/admin/accounts/:id', async ({ user, params, body }) => {
@@ -568,10 +771,104 @@ route('DELETE', '/api/admin/accounts/:id', async ({ user, params }) => {
   const acc = q1('SELECT * FROM users WHERE id=?', Number(params.id));
   assert(acc, 'Không tìm thấy tài khoản');
   assert(acc.id !== user.id, 'Không thể xoá tài khoản đang đăng nhập');
-  assert(acc.role !== 'student', 'Xoá tài khoản sinh viên trong tab “Tài khoản SV” của lớp học');
   run('DELETE FROM users WHERE id=?', acc.id);
   audit(user.id, 'delete_account', acc.username);
   return { ok: true };
+});
+
+route('POST', '/api/admin/accounts/bulk-delete', async ({ user, body }) => {
+  assert(user.role === 'admin', 'Chỉ quản trị viên mới có quyền xoá hàng loạt', 403);
+  const ids = Array.isArray(body?.ids) ? [...new Set(body.ids.map(Number).filter((n) => Number.isInteger(n) && n > 0))] : [];
+  assert(ids.length > 0, 'Chưa chọn tài khoản cần xoá');
+  let deleted = 0, skipped = 0;
+  db.exec('BEGIN');
+  try {
+    for (const id of ids) {
+      if (id === user.id) { skipped++; continue; }
+      const r = run('DELETE FROM users WHERE id=?', id);
+      if (r.changes) deleted++; else skipped++;
+    }
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  audit(user.id, 'bulk_delete_accounts', `${deleted} tài khoản`, skipped ? `Bỏ qua ${skipped}` : null);
+  return { ok: true, deleted, skipped };
+});
+
+route('POST', '/api/admin/accounts/bulk-create', async ({ user, body }) => {
+  assert(user.role === 'admin', 'Chỉ quản trị viên mới có quyền cấp tài khoản hàng loạt', 403);
+  const items = Array.isArray(body?.accounts) ? body.accounts : [];
+  assert(items.length > 0, 'Danh sách tài khoản trống');
+  assert(items.length <= 500, 'Tối đa 500 tài khoản mỗi lần tải lên');
+  const defRole = ['admin', 'teacher', 'student'].includes(body?.defaultRole) ? body.defaultRole : 'teacher';
+  const defPwRaw = String(body?.defaultPassword || process.env.STUDENT_PASSWORD || '123456');
+  assert(defPwRaw.length >= 6, 'Mật khẩu mặc định phải có ít nhất 6 ký tự');
+  const mapRole = (raw) => {
+    const s = String(raw || '').toLowerCase().normalize('NFC').trim();
+    if (!s) return defRole;
+    if (/admin|quản trị|quan tri|qt/.test(s)) return 'admin';
+    if (/teacher|giáo viên|giao vien|giảng viên|giang vien|\bgv\b/.test(s)) return 'teacher';
+    if (/student|sinh viên|sinh vien|học viên|hoc vien|\bsv\b/.test(s)) return 'student';
+    return defRole;
+  };
+  let created = 0, linked = 0, skipped = 0;
+  const errors = [];
+  db.exec('BEGIN');
+  try {
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i] || {};
+      const username = String(it.username || '').trim();
+      const fullName = String(it.full_name || '').trim();
+      const role = mapRole(it.role);
+      const pw = it.password && String(it.password).trim() ? String(it.password).trim() : defPwRaw;
+      const rawStudentId = role === 'student' ? String(it.student_id || username).trim() : null;
+      const classId = it.class_id ? String(it.class_id).trim().toUpperCase() : '';
+      if (!username || !fullName) { skipped++; errors.push(`Dòng ${i + 1}: thiếu tên đăng nhập hoặc họ tên`); continue; }
+
+      if (role === 'student') {
+        const existingStudent = findStudentById(rawStudentId);
+        const studentId = existingStudent ? existingStudent.id : rawStudentId;
+        const existingAcc = q1('SELECT * FROM users WHERE student_id=? COLLATE NOCASE', studentId)
+          || q1('SELECT * FROM users WHERE username=? COLLATE NOCASE', username);
+        const clsExists = classId && q1('SELECT id FROM classes WHERE id=? COLLATE NOCASE', classId);
+        const canonicalClassId = clsExists ? clsExists.id : '';
+
+        // Nếu tài khoản SV đã tồn tại → giữ nguyên tài khoản, tự động thêm môn/lớp mới vào tài khoản đó
+        if (existingAcc && existingAcc.role === 'student') {
+          const targetSid = existingAcc.student_id || studentId;
+          if (!findStudentById(targetSid)) {
+            run('INSERT OR IGNORE INTO students(id,full_name,class_code) VALUES(?,?,?)', targetSid, fullName, canonicalClassId || 'CHUA_XEP_LOP');
+          }
+          if (canonicalClassId) {
+            const enr = run('INSERT OR IGNORE INTO enrollments(student_id,class_id) VALUES(?,?)', targetSid, canonicalClassId);
+            if (enr.changes) { linked++; continue; }
+            skipped++; errors.push(`${targetSid}: đã có tài khoản và đã thuộc lớp ${canonicalClassId}`);
+            continue;
+          }
+          skipped++; errors.push(`${targetSid}: đã có tài khoản (chưa chọn lớp mới để thêm)`);
+          continue;
+        }
+        if (existingAcc) { skipped++; errors.push(`${username}: tên đăng nhập đã tồn tại`); continue; }
+        if (pw.length < 6) { skipped++; errors.push(`${username}: mật khẩu dưới 6 ký tự`); continue; }
+        if (!existingStudent) {
+          run('INSERT OR IGNORE INTO students(id,full_name,class_code) VALUES(?,?,?)', studentId, fullName, canonicalClassId || 'CHUA_XEP_LOP');
+        }
+        if (canonicalClassId) run('INSERT OR IGNORE INTO enrollments(student_id,class_id) VALUES(?,?)', studentId, canonicalClassId);
+        run('INSERT INTO users(username,password_hash,role,full_name,student_id) VALUES(?,?,?,?,?)',
+          existingStudent ? existingStudent.id : username, hashPassword(pw), 'student', fullName, studentId);
+        created++;
+        continue;
+      }
+
+      if (pw.length < 6) { skipped++; errors.push(`${username}: mật khẩu dưới 6 ký tự`); continue; }
+      if (q1('SELECT 1 AS x FROM users WHERE username=? COLLATE NOCASE', username)) { skipped++; errors.push(`${username}: tên đăng nhập đã tồn tại`); continue; }
+      run('INSERT INTO users(username,password_hash,role,full_name,student_id) VALUES(?,?,?,?,?)',
+        username, hashPassword(pw), role, fullName, null);
+      created++;
+    }
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  audit(user.id, 'bulk_create_accounts', `${created} tạo mới, ${linked} gán thêm lớp`, skipped ? `Bỏ qua ${skipped}` : null);
+  return { ok: true, created, linked, skipped, errors, defaultPassword: defPwRaw };
 });
 
 route('GET', '/api/admin/teachers', async ({ user }) => {
@@ -626,9 +923,40 @@ route('DELETE', '/api/admin/teachers/:id', async ({ user, params }) => {
   return { ok: true };
 });
 
+const DEFAULT_BRANDING = {
+  school_name: 'Trường Cao đẳng An Giang',
+  department_name: 'Khoa Cơ khí - Xây dựng',
+  app_name: 'Theo dõi điểm danh và chuyên cần của sinh viên',
+  login_intro: 'Chào mừng quay trở lại! Hệ thống hỗ trợ quản lý buổi học, điểm danh, điểm tác phong và kết quả kiểm tra trực tuyến.',
+};
+
+function getBranding() {
+  const row = q1('SELECT value FROM config WHERE key=?', 'branding');
+  if (row) {
+    try {
+      const parsed = JSON.parse(row.value);
+      return {
+        school_name: String(parsed?.school_name || '').trim() || DEFAULT_BRANDING.school_name,
+        department_name: String(parsed?.department_name || '').trim() || DEFAULT_BRANDING.department_name,
+        app_name: String(parsed?.app_name || '').trim() || DEFAULT_BRANDING.app_name,
+        login_intro: String(parsed?.login_intro || '').trim() || DEFAULT_BRANDING.login_intro,
+      };
+    } catch { /* bỏ qua */ }
+  }
+  return { ...DEFAULT_BRANDING };
+}
+
+route('GET', '/api/public/branding', async () => {
+  return { branding: getBranding() };
+}, { public: true });
+
 route('GET', '/api/admin/settings', async ({ user }) => {
   assert(user.role === 'admin', 'Không có quyền', 403);
-  return { absence_warning_pct: Number(getSetting('absence_warning_pct', '20')), exam_types: examTypesConfig() };
+  return {
+    absence_warning_pct: Number(getSetting('absence_warning_pct', '20')),
+    exam_types: examTypesConfig(),
+    branding: getBranding(),
+  };
 });
 
 route('PUT', '/api/admin/settings', async ({ user, body }) => {
@@ -642,8 +970,17 @@ route('PUT', '/api/admin/settings', async ({ user, body }) => {
     const clean = body.exam_types.filter((t) => t && t.key).map((t) => ({ key: t.key, name: String(t.name), weight: Number(t.weight) || 0 }));
     run('INSERT OR REPLACE INTO config(key,value) VALUES(?,?)', 'exam_types', JSON.stringify(clean));
   }
+  if (body.branding && typeof body.branding === 'object') {
+    const next = {
+      school_name: String(body.branding.school_name || '').trim().slice(0, 120) || DEFAULT_BRANDING.school_name,
+      department_name: String(body.branding.department_name || '').trim().slice(0, 120) || DEFAULT_BRANDING.department_name,
+      app_name: String(body.branding.app_name || '').trim().slice(0, 160) || DEFAULT_BRANDING.app_name,
+      login_intro: String(body.branding.login_intro || '').trim().slice(0, 400) || DEFAULT_BRANDING.login_intro,
+    };
+    run('INSERT OR REPLACE INTO config(key,value) VALUES(?,?)', 'branding', JSON.stringify(next));
+  }
   audit(user.id, 'update_settings');
-  return { ok: true };
+  return { ok: true, branding: getBranding() };
 });
 
 route('GET', '/api/admin/audit', async ({ user }) => {
@@ -691,18 +1028,19 @@ route('POST', '/api/classes/import', async ({ user, body }) => {
   assert(list.length <= 500, 'Tối đa 500 sinh viên mỗi lần nhập');
 
   const tid = user.role === 'teacher' ? user.id : null;
-  let inserted = 0, updated = 0, skipped = 0;
+  let inserted = 0, updated = 0, linked = 0, skipped = 0;
   const errors = [];
   db.exec('BEGIN');
   try {
     run('INSERT INTO classes(id,name,subject,semester,schedule,credit,teacher_id) VALUES(?,?,?,?,?,?,?)',
       cid, String(name).trim(), subject || null, semester || null, schedule || null, Number(credit) || 0, tid);
     for (const it of list) {
-      const sid = String(it?.id ?? '').trim();
+      const rawSid = String(it?.id ?? '').trim();
       const fullName = String(it?.full_name ?? '').trim();
       const dob = /^\d{4}-\d{2}-\d{2}$/.test(it?.dob || '') ? it.dob : null;
-      if (!sid || !fullName) { skipped++; errors.push({ id: sid, reason: 'Thiếu mã SV hoặc họ tên' }); continue; }
-      const exists = q1('SELECT id FROM students WHERE id=?', sid);
+      if (!rawSid || !fullName) { skipped++; errors.push({ id: rawSid, reason: 'Thiếu mã SV hoặc họ tên' }); continue; }
+      const exists = findStudentById(rawSid);
+      const sid = exists ? exists.id : rawSid;
       if (exists) {
         run('UPDATE students SET full_name=?, dob=COALESCE(?, dob) WHERE id=?', fullName, dob, sid);
         updated++;
@@ -711,7 +1049,10 @@ route('POST', '/api/classes/import', async ({ user, body }) => {
         inserted++;
       }
       run('INSERT OR IGNORE INTO enrollments(student_id,class_id) VALUES(?,?)', sid, cid);
-      if (!q1('SELECT 1 AS x FROM users WHERE student_id=?', sid)) {
+      const existingAcc = q1('SELECT id FROM users WHERE student_id=? COLLATE NOCASE', sid);
+      if (existingAcc) {
+        linked++;
+      } else {
         run(`INSERT OR IGNORE INTO users(username,password_hash,role,full_name,student_id) VALUES(?,?,'student',?,?)`,
           sid, STUDENT_HASH, fullName, sid);
       }
@@ -719,8 +1060,8 @@ route('POST', '/api/classes/import', async ({ user, body }) => {
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
 
-  audit(user.id, 'create_class', cid, `${name} • ${inserted + updated} SV từ file`);
-  return { ok: true, id: cid, inserted, updated, skipped, errors, defaultPassword: process.env.STUDENT_PASSWORD || '123456' };
+  audit(user.id, 'create_class', cid, `${name} • ${inserted + updated} SV từ file (${linked} gán thêm vào TK có sẵn)`);
+  return { ok: true, id: cid, inserted, updated, linked, skipped, errors, defaultPassword: process.env.STUDENT_PASSWORD || '123456' };
 });
 
 /* Tạo lớp học mới (giáo viên tự tạo lớp của mình; admin tạo và gán giáo viên) */
@@ -764,12 +1105,42 @@ route('DELETE', '/api/classes/:id', async ({ user, params }) => {
   return { ok: true };
 });
 
+route('POST', '/api/classes/bulk-delete', async ({ user, body }) => {
+  assert(user.role === 'admin', 'Chỉ quản trị viên mới có quyền xoá lớp hoặc tài khoản lớp', 403);
+  const ids = Array.isArray(body?.ids) ? [...new Set(body.ids.map((x) => String(x || '').trim()).filter(Boolean))] : [];
+  assert(ids.length > 0, 'Chưa chọn lớp nào');
+  const mode = body?.mode === 'accounts' ? 'accounts' : 'classes';
+  let deletedClasses = 0, deletedAccounts = 0;
+  db.exec('BEGIN');
+  try {
+    if (mode === 'accounts') {
+      for (const cid of ids) {
+        const r = run(`DELETE FROM users WHERE role='student' AND student_id IN (SELECT student_id FROM enrollments WHERE class_id=?)`, cid);
+        deletedAccounts += r.changes || 0;
+      }
+    } else {
+      for (const cid of ids) {
+        const r = run('DELETE FROM classes WHERE id=?', cid);
+        deletedClasses += r.changes || 0;
+      }
+    }
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  if (mode === 'accounts') {
+    audit(user.id, 'bulk_delete_class_accounts', ids.join(', '), `${deletedAccounts} tài khoản SV`);
+  } else {
+    audit(user.id, 'bulk_delete_classes', ids.join(', '), `${deletedClasses} lớp`);
+  }
+  return { ok: true, mode, deletedClasses, deletedAccounts };
+});
+
 /* --- Danh mục --- */
 route('GET', '/api/classes', async ({ user }) => {
   assert(user.role !== 'student', 'Không có quyền', 403);
   const base = `SELECT c.*, u.full_name AS teacher,
        (SELECT COUNT(*) FROM enrollments e WHERE e.class_id=c.id) AS student_count,
-       (SELECT COUNT(*) FROM sessions s WHERE s.class_id=c.id) AS session_count
+       (SELECT COUNT(*) FROM sessions s WHERE s.class_id=c.id) AS session_count,
+       (SELECT COUNT(*) FROM users us JOIN enrollments e ON e.student_id=us.student_id WHERE e.class_id=c.id AND us.role='student') AS account_count
        FROM classes c LEFT JOIN users u ON u.id=c.teacher_id`;
   const rows = user.role === 'admin'
     ? qa(`${base} ORDER BY c.id`)
@@ -786,7 +1157,8 @@ route('GET', '/api/classes/:id', async ({ user, params }) => {
       JOIN enrollments e ON e.student_id=s.id WHERE e.class_id=? ORDER BY s.id`, params.id);
   const sessions = qa('SELECT * FROM sessions WHERE class_id=? ORDER BY date, start_h', params.id);
   const exams = qa('SELECT * FROM exams WHERE class_id=? ORDER BY sort_order,id', params.id);
-  const records = qa(`SELECT r.session_id, r.student_id, r.status, r.note, r.updated_at
+  const records = qa(`SELECT r.session_id, r.student_id, r.status, r.note, r.updated_at,
+      r.source, r.student_lat, r.student_lng, r.student_accuracy, r.distance_m, r.checkin_at
       FROM records r JOIN sessions s ON s.id=r.session_id WHERE s.class_id=?`, params.id);
   const deductions = qa(`SELECT d.*, se.date AS session_date FROM deductions d
       LEFT JOIN sessions se ON se.id=d.session_id WHERE d.class_id=?`, params.id);
@@ -794,7 +1166,7 @@ route('GET', '/api/classes/:id', async ({ user, params }) => {
       FROM exam_scores es JOIN exams e ON e.id=es.exam_id WHERE e.class_id=?`, params.id);
   const stats = {};
   for (const s of students) stats[s.id] = studentClassStats(params.id, s.id);
-  return { class: cls, students, sessions, exams, records, deductions, scores, stats, maxPct, codes: CODES, examTypes: examTypesConfig() };
+  return { class: cls, students, sessions, exams, records, deductions, scores, stats, maxPct, codes: CODES, examTypes: examTypesConfig(), today: todayVN() };
 });
 
 /* --- Buổi học --- */
@@ -876,10 +1248,124 @@ route('PUT', '/api/sessions/:id/status', async ({ user, params, body }) => {
   assert(q1('SELECT 1 AS x FROM enrollments WHERE class_id=? AND student_id=?', sess.class_id, student_id), 'Sinh viên không thuộc lớp');
   assert(['present', 'V', 'P', 'exempt', 'late'].includes(status), 'Trạng thái không hợp lệ');
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-  run(`INSERT INTO records(session_id,student_id,status,note,updated_at) VALUES(?,?,?,?,?)
-       ON CONFLICT(session_id,student_id) DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at`,
+  run(`INSERT INTO records(session_id,student_id,status,note,updated_at,source) VALUES(?,?,?,?,?,'teacher')
+       ON CONFLICT(session_id,student_id) DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at,source='teacher'`,
     sess.id, student_id, status, note || null, now);
   return { ok: true, updated_at: now };
+});
+
+/* --- Giáo viên mở / đóng tự điểm danh & định vị GPS --- */
+route('GET', '/api/teacher/checkin-reminders', async ({ user }) => {
+  assert(user.role === 'teacher' || user.role === 'admin', 'Không có quyền', 403);
+  const now = nowVN();
+  const baseSql = `SELECT s.*, c.name AS class_name, c.subject, u.full_name AS teacher_name,
+      (SELECT COUNT(*) FROM enrollments e WHERE e.class_id=c.id) AS student_count,
+      (SELECT COUNT(*) FROM records r WHERE r.session_id=s.id AND r.source='self') AS self_checkin_count
+      FROM sessions s
+      JOIN classes c ON c.id=s.class_id
+      LEFT JOIN users u ON u.id=c.teacher_id
+      WHERE s.date=?`;
+  const rows = user.role === 'admin'
+    ? qa(`${baseSql} ORDER BY s.start_h, s.class_id`, now.date)
+    : qa(`${baseSql} AND c.teacher_id=? ORDER BY s.start_h, s.class_id`, now.date, user.id);
+
+  const enriched = rows.map((s) => {
+    const startMin = parseHHMM(s.start_h);
+    const endMin = parseHHMM(s.end_h);
+    const minutesUntilStart = startMin != null ? startMin - now.minutes : null;
+    const minutesUntilEnd = endMin != null ? endMin - now.minutes : null;
+    let state = 'upcoming';
+    if (Number(s.checkin_open) === 1) state = 'open';
+    else if (minutesUntilEnd != null && minutesUntilEnd <= 0) state = 'ended';
+    else if (minutesUntilStart != null && minutesUntilStart <= REMINDER_LEAD_MIN) state = 'due_now';
+    return {
+      ...s,
+      minutes_until_start: minutesUntilStart,
+      minutes_until_end: minutesUntilEnd,
+      reminder_state: state,
+    };
+  });
+
+  const reminders = enriched.filter((s) => s.reminder_state === 'due_now');
+  return {
+    now,
+    lead_minutes: REMINDER_LEAD_MIN,
+    radius_default: CHECKIN_RADIUS_DEFAULT,
+    reminders,
+    todaySessions: enriched,
+  };
+});
+
+route('POST', '/api/sessions/:id/checkin/open', async ({ user, params, body }) => {
+  const sess = q1('SELECT * FROM sessions WHERE id=?', Number(params.id));
+  assert(sess, 'Không tìm thấy buổi học', 404);
+  assert(canAccessClass(user, sess.class_id), 'Không có quyền với lớp này', 403);
+  assert(validCoords(body?.lat, body?.lng), 'Cần định vị GPS thiết bị của giáo viên để mở tự điểm danh', 400);
+
+  const lat = Number(body.lat);
+  const lng = Number(body.lng);
+  const accuracy = Number.isFinite(Number(body.accuracy)) && Number(body.accuracy) >= 0 ? Math.round(Number(body.accuracy)) : null;
+  const rawRadius = Number(body.radius_m);
+  const radiusM = Number.isFinite(rawRadius) && rawRadius >= 50 && rawRadius <= 5000 ? Math.round(rawRadius) : CHECKIN_RADIUS_DEFAULT;
+  const now = nowVN();
+
+  run(`UPDATE sessions SET
+       checkin_open=1,
+       checkin_opened_at=?,
+       checkin_closed_at=NULL,
+       checkin_radius_m=?,
+       teacher_lat=?,
+       teacher_lng=?,
+       teacher_accuracy=?,
+       teacher_loc_updated_at=?,
+       teacher_id_opened=?
+       WHERE id=?`,
+    now.iso, radiusM, lat, lng, accuracy, now.iso, user.id, sess.id);
+
+  audit(user.id, 'open_checkin', `${sess.class_id} #${sess.id}`, `${sess.date} ${sess.start_h} · GPS ${lat.toFixed(5)},${lng.toFixed(5)} · BK ${radiusM}m`);
+  const updated = q1('SELECT * FROM sessions WHERE id=?', sess.id);
+  return { ok: true, session: updated };
+});
+
+route('PUT', '/api/sessions/:id/checkin/location', async ({ user, params, body }) => {
+  const sess = q1('SELECT * FROM sessions WHERE id=?', Number(params.id));
+  assert(sess, 'Không tìm thấy buổi học', 404);
+  assert(canAccessClass(user, sess.class_id), 'Không có quyền với lớp này', 403);
+  assert(validCoords(body?.lat, body?.lng), 'Toạ độ GPS không hợp lệ', 400);
+
+  const lat = Number(body.lat);
+  const lng = Number(body.lng);
+  const accuracy = Number.isFinite(Number(body.accuracy)) && Number(body.accuracy) >= 0 ? Math.round(Number(body.accuracy)) : null;
+  const rawRadius = body.radius_m != null ? Number(body.radius_m) : null;
+  const radiusM = rawRadius != null && Number.isFinite(rawRadius) && rawRadius >= 50 && rawRadius <= 5000
+    ? Math.round(rawRadius)
+    : (Number(sess.checkin_radius_m) || CHECKIN_RADIUS_DEFAULT);
+  const now = nowVN();
+
+  run(`UPDATE sessions SET
+       checkin_radius_m=?,
+       teacher_lat=?,
+       teacher_lng=?,
+       teacher_accuracy=?,
+       teacher_loc_updated_at=?,
+       teacher_id_opened=?
+       WHERE id=?`,
+    radiusM, lat, lng, accuracy, now.iso, user.id, sess.id);
+
+  audit(user.id, 'update_checkin_location', `${sess.class_id} #${sess.id}`, `GPS ${lat.toFixed(5)},${lng.toFixed(5)} · BK ${radiusM}m`);
+  const updated = q1('SELECT * FROM sessions WHERE id=?', sess.id);
+  return { ok: true, session: updated };
+});
+
+route('POST', '/api/sessions/:id/checkin/close', async ({ user, params }) => {
+  const sess = q1('SELECT * FROM sessions WHERE id=?', Number(params.id));
+  assert(sess, 'Không tìm thấy buổi học', 404);
+  assert(canAccessClass(user, sess.class_id), 'Không có quyền với lớp này', 403);
+  const now = nowVN();
+  run('UPDATE sessions SET checkin_open=0, checkin_closed_at=? WHERE id=?', now.iso, sess.id);
+  audit(user.id, 'close_checkin', `${sess.class_id} #${sess.id}`, `${sess.date} ${sess.start_h}`);
+  const updated = q1('SELECT * FROM sessions WHERE id=?', sess.id);
+  return { ok: true, session: updated };
 });
 
 route('PUT', '/api/sessions/:id/bulk', async ({ user, params, body }) => {
@@ -889,8 +1375,8 @@ route('PUT', '/api/sessions/:id/bulk', async ({ user, params, body }) => {
   const items = body.items || [];
   const valid = ['present', 'V', 'P', 'exempt', 'late'];
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-  const upd = db.prepare(`INSERT INTO records(session_id,student_id,status,note,updated_at) VALUES(?,?,?,?,?)
-       ON CONFLICT(session_id,student_id) DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at`);
+  const upd = db.prepare(`INSERT INTO records(session_id,student_id,status,note,updated_at,source) VALUES(?,?,?,?,?,'teacher')
+       ON CONFLICT(session_id,student_id) DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at,source='teacher'`);
   db.exec('BEGIN');
   try {
     for (const it of items) {
@@ -1036,6 +1522,30 @@ route('POST', '/api/classes/:id/accounts', async ({ user, params, body }) => {
   return { ok: true, created, exists, defaultPassword: defPw };
 });
 
+route('POST', '/api/classes/:id/accounts/delete', async ({ user, params, body }) => {
+  assert(user.role === 'admin', 'Chỉ quản trị viên mới có quyền xoá tài khoản sinh viên', 403);
+  assert(q1('SELECT id FROM classes WHERE id=?', params.id), 'Không tìm thấy lớp', 404);
+  const studentIds = Array.isArray(body?.student_ids)
+    ? [...new Set(body.student_ids.map((x) => String(x || '').trim()).filter(Boolean))]
+    : [];
+  let deleted = 0;
+  db.exec('BEGIN');
+  try {
+    if (studentIds.length > 0) {
+      for (const sid of studentIds) {
+        const r = run(`DELETE FROM users WHERE role='student' AND student_id=? AND student_id IN (SELECT student_id FROM enrollments WHERE class_id=?)`, sid, params.id);
+        deleted += r.changes || 0;
+      }
+    } else {
+      const r = run(`DELETE FROM users WHERE role='student' AND student_id IN (SELECT student_id FROM enrollments WHERE class_id=?)`, params.id);
+      deleted = r.changes || 0;
+    }
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  audit(user.id, 'delete_class_accounts', params.id, `${deleted} tài khoản SV`);
+  return { ok: true, deleted };
+});
+
 route('POST', '/api/students/:id/reset-password', async ({ user, params, body }) => {
   assert(user.role !== 'student', 'Không có quyền', 403);
   const u = q1('SELECT * FROM users WHERE student_id=?', params.id);
@@ -1061,14 +1571,23 @@ route('POST', '/api/classes/:id/students', async ({ user, params, body }) => {
   assert(canAccessClass(user, params.id), 'Không có quyền', 403);
   const { id, full_name, dob } = body || {};
   assert(id && full_name, 'Nhập mã SV và họ tên');
-  if (!q1('SELECT 1 AS x FROM students WHERE id=?', String(id).trim())) {
-    run('INSERT INTO students(id,full_name,dob,class_code) VALUES(?,?,?,?)', String(id).trim(), String(full_name).trim(), dob || null, params.id);
+  const rawId = String(id).trim();
+  const fullName = String(full_name).trim();
+  const exists = findStudentById(rawId);
+  const sid = exists ? exists.id : rawId;
+  if (!exists) {
+    run('INSERT INTO students(id,full_name,dob,class_code) VALUES(?,?,?,?)', sid, fullName, dob || null, params.id);
+  } else {
+    run('UPDATE students SET full_name=?, dob=COALESCE(?, dob) WHERE id=?', fullName, dob || null, sid);
   }
-  run('INSERT OR IGNORE INTO enrollments(student_id,class_id) VALUES(?,?)', String(id).trim(), params.id);
-  run(`INSERT OR IGNORE INTO users(username,password_hash,role,full_name,student_id) VALUES(?,?,'student',?,?)`,
-    String(id).trim(), STUDENT_HASH, String(full_name).trim(), String(id).trim());
-  audit(user.id, 'add_student', params.id, id);
-  return { ok: true };
+  run('INSERT OR IGNORE INTO enrollments(student_id,class_id) VALUES(?,?)', sid, params.id);
+  const existingAcc = q1('SELECT id FROM users WHERE student_id=? COLLATE NOCASE', sid);
+  if (!existingAcc) {
+    run(`INSERT OR IGNORE INTO users(username,password_hash,role,full_name,student_id) VALUES(?,?,'student',?,?)`,
+      sid, STUDENT_HASH, fullName, sid);
+  }
+  audit(user.id, 'add_student', params.id, sid + (existingAcc ? ' (gán thêm vào TK có sẵn)' : ''));
+  return { ok: true, student_id: sid, linked: Boolean(existingAcc) };
 });
 
 /* Nhập danh sách sinh viên hàng loạt từ file (Excel/CSV/TXT đã phân tích ở client) */
@@ -1079,40 +1598,41 @@ route('POST', '/api/classes/:id/students/bulk', async ({ user, params, body }) =
   assert(list.length > 0, 'Danh sách trống');
   assert(list.length <= 500, 'Tối đa 500 sinh viên mỗi lần nhập');
   const defPw = process.env.STUDENT_PASSWORD || '123456';
-  let inserted = 0, updated = 0, skipped = 0;
+  let inserted = 0, updated = 0, linked = 0, skipped = 0;
   const errors = [];
-  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
   db.exec('BEGIN');
   try {
     for (const it of list) {
-      const id = String(it?.id ?? '').trim();
+      const rawId = String(it?.id ?? '').trim();
       const name = String(it?.full_name ?? '').trim();
       const dob = /^\d{4}-\d{2}-\d{2}$/.test(it?.dob || '') ? it.dob : null;
-      if (!id || !name) { skipped++; errors.push({ id, reason: 'Thiếu mã SV hoặc họ tên' }); continue; }
-      const exists = q1('SELECT id, full_name, dob FROM students WHERE id=?', id);
+      if (!rawId || !name) { skipped++; errors.push({ id: rawId, reason: 'Thiếu mã SV hoặc họ tên' }); continue; }
+      const exists = findStudentById(rawId);
+      const id = exists ? exists.id : rawId;
       if (exists) {
         if (exists.full_name !== name || (dob && exists.dob !== dob)) {
           run('UPDATE students SET full_name=?, dob=COALESCE(?, dob), class_code=COALESCE(class_code, ?) WHERE id=?', name, dob, params.id, id);
-          updated++;
-        } else updated++;
+        }
+        updated++;
       } else {
         run('INSERT INTO students(id,full_name,dob,class_code) VALUES(?,?,?,?)', id, name, dob, params.id);
         inserted++;
       }
       // ghi danh vào lớp nếu chưa có
       run('INSERT OR IGNORE INTO enrollments(student_id,class_id) VALUES(?,?)', id, params.id);
-      // cấp tài khoản đăng nhập cho sinh viên nếu chưa có
-      if (!q1('SELECT 1 AS x FROM users WHERE student_id=?', id)) {
+      // nếu SV đã có tài khoản thì giữ nguyên và gán môn học mới vào tài khoản đó
+      if (q1('SELECT 1 AS x FROM users WHERE student_id=? COLLATE NOCASE', id)) {
+        run(`UPDATE users SET full_name=? WHERE student_id=? COLLATE NOCASE`, name, id);
+        linked++;
+      } else {
         run(`INSERT OR IGNORE INTO users(username,password_hash,role,full_name,student_id) VALUES(?,?,'student',?,?)`,
           id, STUDENT_HASH, name, id);
-      } else {
-        run(`UPDATE users SET full_name=? WHERE student_id=?`, name, id);
       }
     }
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
-  audit(user.id, 'import_students', params.id, `${inserted} mới, ${updated} cập nhật, ${skipped} bỏ qua`);
-  return { ok: true, inserted, updated, skipped, errors, defaultPassword: defPw };
+  audit(user.id, 'import_students', params.id, `${inserted} mới, ${updated} cập nhật, ${linked} gán thêm vào TK có sẵn, ${skipped} bỏ qua`);
+  return { ok: true, inserted, updated, linked, skipped, errors, defaultPassword: defPw };
 });
 
 route('DELETE', '/api/classes/:classId/students/:studentId', async ({ user, params }) => {
@@ -1209,8 +1729,12 @@ const server = createServer(async (req, res) => {
       const body = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) ? await readBody(req) : {};
       const result = await found.handler({ user, params: found.params, query: Object.fromEntries(url.searchParams), body, req });
       const headers = { ...cors };
-      if (found.setCookie) headers['Set-Cookie'] = `${COOKIE}=${encodeURIComponent(result.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${TOKEN_TTL / 1000}`;
-      if (result?.clearCookie) headers['Set-Cookie'] = `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+      const isHttps = req.headers['x-forwarded-proto'] === 'https' || req.socket?.encrypted;
+      const cookieAttrs = isHttps
+        ? 'Path=/; HttpOnly; SameSite=None; Secure; Partitioned'
+        : 'Path=/; HttpOnly; SameSite=Lax';
+      if (found.setCookie) headers['Set-Cookie'] = `${COOKIE}=${encodeURIComponent(result.token)}; ${cookieAttrs}; Max-Age=${TOKEN_TTL / 1000}`;
+      if (result?.clearCookie) headers['Set-Cookie'] = `${COOKIE}=; ${cookieAttrs}; Max-Age=0`;
       return send(res, 200, result, headers);
     } catch (e) {
       const status = e.status || 500;
@@ -1229,7 +1753,7 @@ const server = createServer(async (req, res) => {
   res.writeHead(200, {
     'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
     'Cache-Control': pathname.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
-    'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'same-origin',
+    'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin',
   });
   res.end(content);
 });
@@ -1238,16 +1762,18 @@ process.on('uncaughtException', (e) => console.error('uncaught', e));
 process.on('unhandledRejection', (e) => console.error('unhandled', e));
 
 server.listen(PORT, HOST, async () => {
-  console.log(`\n  ✅ Web điểm danh & chấm điểm đang chạy`);
+  console.log(`\n  ✅ Theo dõi điểm danh và chuyên cần của sinh viên — Khoa Cơ khí - Xây dựng`);
   console.log(`  ➜  http://localhost:${PORT}`);
-  console.log(`\n  Giáo viên mẫu   : gv.anh / Gv@123456`);
-  console.log(`  Sinh viên mẫu   : CK24OT3301 / 123456`);
-  if (freshInstall && !ADMIN_PASSWORD_FROM_ENV) {
-    console.log(`\n  🔑 Mật khẩu quản trị khởi tạo: ${ADMIN_PASSWORD}`);
-    console.log(`     (chỉ hiển thị một lần — hãy đổi ngay sau khi đăng nhập)`);
-  }
   if (lockedDefaultAdminBy) {
     console.log(`  🔒 Tài khoản "admin" mặc định đã tự khoá (đã có quản trị: ${lockedDefaultAdminBy})`);
+  }
+  if (freshInstall) {
+    if (!ADMIN_PASSWORD_FROM_ENV) {
+      console.log(`\n  🔑 Mật khẩu quản trị khởi tạo: ${ADMIN_PASSWORD}`);
+      console.log('     (chỉ hiển thị một lần — hãy đổi ngay sau khi đăng nhập)');
+    }
+    console.log(`  👨‍🏫 Giáo viên mẫu: Blad / ${TEACHER_PASSWORD}`);
+    console.log('');
   }
   console.log(`  ↺  Quên mật khẩu quản trị? Chạy: node server.js --reset-admin`);
   console.log(`  💾 Tự động sao lưu CSDL lúc ${BACKUP_HOUR}:00 hằng ngày, giữ ${BACKUP_KEEP} bản\n`);

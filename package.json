@@ -4,10 +4,10 @@
   "description": "Web điểm danh & chấm điểm kiểm tra cho giáo viên và sinh viên khoa Cơ khí",
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "vite build && node server.js",
     "dev:api": "node server.js",
     "build": "vite build",
-    "start": "vite build && node server.js",
+    "start": "node server.js",
     "seed": "node seed.js"
   },
   "engines": {

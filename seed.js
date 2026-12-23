@@ -57,7 +57,7 @@ export function parseCell(raw) {
   return { status, items };
 }
 
-export function seedDatabase(db, { ADMIN_HASH, STUDENT_HASH }) {
+export function seedDatabase(db, { ADMIN_HASH, TEACHER_HASH }) {
   const insUser = db.prepare(`INSERT INTO users(username,password_hash,role,full_name,student_id) VALUES(?,?,?,?,?)`);
   const insStudent = db.prepare(`INSERT INTO students(id,full_name,dob,class_code) VALUES(?,?,?,?)`);
   const insEnroll = db.prepare(`INSERT INTO enrollments(student_id,class_id) VALUES(?,?)`);
@@ -71,24 +71,22 @@ export function seedDatabase(db, { ADMIN_HASH, STUDENT_HASH }) {
 
   db.exec('BEGIN');
   try {
-    // Tài khoản
-    insUser.run('admin', ADMIN_HASH, 'admin', 'Quản trị viên', null);
-    const teacherId = insUser.run('gv.anh', hashLike('Gv@123456'), 'teacher', 'Lê Anh Tuấn', null).lastInsertRowid;
-    const teacher2Id = insUser.run('gv.lan', hashLike('Gv@123456'), 'teacher', 'Trần Thị Lan', null).lastInsertRowid;
+    // Tài khoản mặc định theo yêu cầu
+    insUser.run('Admin', ADMIN_HASH, 'admin', 'Quản trị viên', null);
+    const teacherId = insUser.run('Blad', TEACHER_HASH || ADMIN_HASH, 'teacher', 'Bành Lê Anh Đào', null).lastInsertRowid;
 
     // Lớp
     insClass.run('OT3301', 'CK24 OT 3301', 'Kỹ thuật Cơ khí (Thực hành)', 'Học kỳ I - 2026/2027',
       'Thứ Ba & Thứ Tư', 4, teacherId);
     insClass.run('OT3302', 'CK24 OT 3302', 'Công nghệ Chế tạo máy', 'Học kỳ I - 2026/2027',
-      'Thứ Năm', 3, teacher2Id);
+      'Thứ Năm', 3, teacherId);
 
-    // Sinh viên + tài khoản + ghi danh
+    // Sinh viên + ghi danh (không tạo tài khoản mẫu)
     const studentIds = [];
     for (const row of RAW_STUDENTS) {
       const [id, name, dob] = row;
       insStudent.run(id, name, dob, 'OT3301');
       insEnroll.run(id, 'OT3301');
-      insUser.run(id, STUDENT_HASH, 'student', name, id);
       studentIds.push(id);
     }
 
@@ -161,8 +159,16 @@ if (process.argv[1] && process.argv[1].replace(/\\/g, '/').endsWith('seed.js')) 
   await (await import('node:fs/promises')).mkdir(path.join(dir, 'data'), { recursive: true });
   const db = new DatabaseSync(dbFile);
   db.exec('PRAGMA foreign_keys = ON;');
-  const ADMIN_HASH = hashLike(process.env.ADMIN_PASSWORD || 'Admin@123');
-  const STUDENT_HASH = hashLike(process.env.STUDENT_PASSWORD || '123456');
-  seedDatabase(db, { ADMIN_HASH, STUDENT_HASH });
-  console.log('Đã nạp dữ liệu mẫu.');
+  const adminPwFromEnv = process.env.ADMIN_PASSWORD || '';
+  const adminPw = adminPwFromEnv || randomBytes(12).toString('base64url');
+  const teacherPw = process.env.TEACHER_PASSWORD || 'Blad@123';
+  const ADMIN_HASH = hashLike(adminPw);
+  const TEACHER_HASH = hashLike(teacherPw);
+  seedDatabase(db, { ADMIN_HASH, TEACHER_HASH });
+  console.log('Đã khởi tạo tài khoản Admin & Giáo viên Blad.');
+  if (!adminPwFromEnv) {
+    console.log(`\n  🔑 Mật khẩu quản trị khởi tạo: ${adminPw}`);
+    console.log('     (chỉ hiển thị một lần — hãy đổi ngay sau khi đăng nhập)');
+  }
+  console.log(`  👨‍🏫 Giáo viên mẫu: Blad / ${teacherPw}`);
 }

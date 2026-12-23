@@ -1,29 +1,151 @@
-import { useState } from 'react';
-import { GraduationCap, Eye, EyeOff, Loader2, ShieldCheck, Users } from 'lucide-react';
-import { Button } from '@/components/ui/button';
-import { Input, Label } from '@/components/ui/input';
+import { useEffect, useState } from 'react';
+import { Eye, EyeOff, GraduationCap, Loader2, Lock, User, Users } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 
+const REMEMBER_KEY = 'khdd_remember_username';
+
 const ROLE_PRESETS = {
-  teacher: { label: 'Giáo viên', icon: Users, user: 'gv.anh', pass: 'Gv@123456', hint: 'Giáo viên dùng tài khoản do quản trị cấp.' },
-  student: { label: 'Sinh viên', icon: GraduationCap, user: 'CK24OT3301', pass: '123456', hint: 'Dùng mã sinh viên. Tài khoản do giáo viên cấp.' },
+  teacher: {
+    label: 'Giáo viên / Admin',
+    icon: Users,
+    placeholder: 'Tên đăng nhập',
+    hint: 'Tài khoản giảng viên và quản trị viên do Quản trị viên cấp.',
+    forgot: 'Giảng viên quên mật khẩu vui lòng liên hệ Quản trị viên để được cấp lại.',
+  },
+  student: {
+    label: 'Sinh viên',
+    icon: GraduationCap,
+    placeholder: 'Mã sinh viên',
+    hint: 'Tài khoản sinh viên đăng nhập bằng mã số sinh viên do giảng viên cấp.',
+    forgot: 'Sinh viên quên mật khẩu vui lòng liên hệ giảng viên phụ trách lớp để đặt lại.',
+  },
 };
 
+/* Họa tiết hình học trừu tượng nền xanh cyan → xanh ngọc → xanh lá giống mẫu */
+function LeftPanelArt() {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 600 560"
+      preserveAspectRatio="xMidYMid slice"
+      className="pointer-events-none absolute inset-0 h-full w-full"
+    >
+      <defs>
+        <linearGradient id="loginBgGrad" x1="0%" y1="35%" x2="100%" y2="70%">
+          <stop offset="0%" stopColor="#00a5e3" />
+          <stop offset="48%" stopColor="#12b4a8" />
+          <stop offset="100%" stopColor="#5cc989" />
+        </linearGradient>
+        <linearGradient id="blobLime" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#e7ea4e" />
+          <stop offset="100%" stopColor="#8bd45c" />
+        </linearGradient>
+        <linearGradient id="blobBlue" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#00b4ec" />
+          <stop offset="100%" stopColor="#0d97d5" />
+        </linearGradient>
+        <linearGradient id="circleLime" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#eaee4c" />
+          <stop offset="100%" stopColor="#6ac458" />
+        </linearGradient>
+        <pattern id="hatchBlue" width="9" height="9" patternTransform="rotate(35)" patternUnits="userSpaceOnUse">
+          <line x1="0" y1="0" x2="0" y2="9" stroke="#0284c7" strokeWidth="2.2" strokeOpacity="0.45" />
+        </pattern>
+        <pattern id="hatchDark" width="8" height="8" patternTransform="rotate(38)" patternUnits="userSpaceOnUse">
+          <line x1="0" y1="0" x2="0" y2="8" stroke="#0f766e" strokeWidth="1.8" strokeOpacity="0.28" />
+        </pattern>
+      </defs>
+
+      {/* Nền gradient chính */}
+      <rect width="600" height="560" fill="url(#loginBgGrad)" />
+
+      {/* Họa tiết sọc chéo trên trái */}
+      <path
+        d="M15,92 C60,60 110,120 148,108 C178,98 186,142 152,162 C110,188 45,198 18,162 C0,138 -8,110 15,92 Z"
+        fill="url(#hatchBlue)"
+      />
+
+      {/* Hình tròn sọc chéo giữa trên */}
+      <circle cx="486" cy="118" r="48" fill="url(#hatchDark)" />
+
+      {/* Khối xanh dương phía trên phải */}
+      <path
+        d="M315,-12 C310,60 358,125 426,120 C482,116 520,66 530,-12 Z"
+        fill="url(#blobBlue)"
+        opacity="0.88"
+      />
+
+      {/* Khối vàng chanh phía trên trái */}
+      <path
+        d="M-12,-10 C25,58 128,88 225,84 C308,81 360,34 374,-12 Z"
+        fill="url(#blobLime)"
+        opacity="0.92"
+      />
+
+      {/* Khối sọc chéo dưới trái */}
+      <path
+        d="M42,468 C90,440 165,456 204,505 C235,544 195,575 130,575 C60,575 12,520 42,468 Z"
+        fill="url(#hatchBlue)"
+      />
+
+      {/* Khối vàng chanh lớn dưới phải */}
+      <path
+        d="M275,572 C292,495 362,468 446,474 C522,480 568,518 598,572 Z"
+        fill="url(#blobLime)"
+        opacity="0.94"
+      />
+
+      {/* Hình tròn vàng chanh ở hai mép */}
+      <circle cx="-2" cy="378" r="30" fill="url(#circleLime)" />
+      <circle cx="586" cy="206" r="24" fill="url(#circleLime)" opacity="0.95" />
+
+      {/* Lớp phủ mờ nhẹ giúp chữ trắng luôn rõ nét */}
+      <rect width="600" height="560" fill="#034d57" fillOpacity="0.16" />
+    </svg>
+  );
+}
+
 export default function Login() {
-  const { login } = useAuth();
+  const { login, branding } = useAuth();
   const [role, setRole] = useState('teacher');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [remember, setRemember] = useState(true);
   const [showPw, setShowPw] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
+  const [info, setInfo] = useState('');
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(REMEMBER_KEY);
+      if (saved) {
+        setUsername(saved);
+        setRemember(true);
+      }
+    } catch {
+      /* bỏ qua nếu trình duyệt chặn localStorage */
+    }
+  }, []);
 
   async function submit(e) {
     e.preventDefault();
     setErr('');
+    setInfo('');
+    const u = username.trim();
+    if (!u || !password) {
+      setErr('Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.');
+      return;
+    }
     setBusy(true);
     try {
-      await login(username.trim(), password);
+      await login(u, password);
+      try {
+        if (remember) localStorage.setItem(REMEMBER_KEY, u);
+        else localStorage.removeItem(REMEMBER_KEY);
+      } catch {
+        /* bỏ qua */
+      }
     } catch (e) {
       setErr(e.message || 'Đăng nhập thất bại');
     } finally {
@@ -31,129 +153,225 @@ export default function Login() {
     }
   }
 
-  function fillDemo() {
-    const p = ROLE_PRESETS[role];
-    setUsername(p.user);
-    setPassword(p.pass);
-    setErr('');
-  }
+  const preset = ROLE_PRESETS[role];
 
   return (
-    <div className="grid min-h-dvh lg:grid-cols-2">
-      {/* Cột trái — thương hiệu */}
-      <aside className="relative hidden overflow-hidden bg-gradient-to-br from-green-700 via-green-600 to-green-500 p-12 text-white lg:flex lg:flex-col lg:justify-between">
-        <div aria-hidden className="pointer-events-none absolute -right-32 -bottom-40 size-[520px] rounded-full bg-white/10" />
-        <div aria-hidden className="pointer-events-none absolute -left-24 -top-24 size-64 rounded-full bg-white/10" />
+    <div className="relative flex min-h-dvh flex-col items-center justify-center overflow-x-clip bg-[#f4f8fc] px-3 pt-4 pb-4 sm:px-8 sm:pt-10 sm:pb-6 lg:px-12">
+      {/* Họa tiết nền ngoài khung thẻ giống mẫu */}
+      <svg
+        aria-hidden="true"
+        viewBox="0 0 1440 900"
+        preserveAspectRatio="xMidYMid slice"
+        className="pointer-events-none fixed inset-0 h-full w-full"
+      >
+        <defs>
+          <linearGradient id="outerTeal" x1="0%" y1="0%" x2="80%" y2="100%">
+            <stop offset="0%" stopColor="#0f766e" />
+            <stop offset="55%" stopColor="#0a6c74" />
+            <stop offset="100%" stopColor="#0b4f58" />
+          </linearGradient>
+        </defs>
+        <rect width="1440" height="900" fill="#f7fafd" />
+        <path
+          d="M0,0 L430,0 C395,180 480,310 380,460 C275,620 140,740 165,900 L0,900 Z"
+          fill="url(#outerTeal)"
+        />
+        <path
+          d="M1110,0 C1180,145 1270,210 1440,220 L1440,0 Z"
+          fill="#e7f0fa"
+        />
+        <ellipse cx="1180" cy="830" rx="340" ry="180" fill="#eef4fb" />
+      </svg>
 
-        <div className="relative flex items-center gap-3 text-lg font-bold">
-          <span className="grid size-11 place-items-center rounded-xl bg-white text-green-700 shadow">
-            <GraduationCap className="size-6" />
-          </span>
-          <div className="leading-tight">
-            Khoa Cơ khí
-            <span className="block text-xs font-medium text-green-100">Điểm danh & Chấm điểm</span>
-          </div>
-        </div>
+      {/* Thẻ đăng nhập trung tâm chia 2 cột */}
+      <div className="relative z-10 grid w-full max-w-[960px] overflow-hidden rounded-2xl bg-white shadow-[0_24px_70px_-15px_rgba(10,60,72,0.28)] ring-1 ring-black/5 lg:grid-cols-[1.22fr_1fr]">
+        {/* Cột trái — Giới thiệu Khoa Cơ khí - Xây dựng, Trường Cao đẳng An Giang */}
+        <aside className="relative flex min-h-[260px] flex-col items-center justify-center overflow-hidden px-5 py-9 text-center text-white sm:min-h-[340px] sm:px-10 sm:py-14 lg:min-h-[540px] lg:px-12 lg:py-14">
+          <LeftPanelArt />
 
-        <div className="relative max-w-lg">
-          <h1 className="text-4xl font-extrabold leading-tight tracking-tight">
-            Theo dõi chuyên cần &amp;<br /> điểm kiểm tra mỗi ngày
-          </h1>
-          <p className="mt-4 text-base text-green-50/90">
-            Điểm danh theo buổi, tự động cộng trừ điểm tác phong và lưu điểm thi — sinh viên xem lại toàn bộ quá trình học tập của mình.
-          </p>
-
-          <ul className="mt-8 grid gap-3">
-            {[
-              ['Điểm danh tức thì', 'Đánh dấu Có mặt / Vắng / Có phép chỉ với một chạm.'],
-              ['Điểm tác phong tự động', 'V trừ 1.0 — vắng có phép trừ 0.5 — vi phạm khác trừ 0.5.'],
-              ['Cảnh báo đỏ — vàng', 'Màu đỏ khi vượt tỷ lệ vắng, màu vàng khi sắp vượt mức.'],
-            ].map(([title, sub]) => (
-              <li key={title} className="flex gap-3 rounded-xl bg-white/12 p-3.5 ring-1 ring-white/10">
-                <span className="mt-0.5 grid size-6 shrink-0 place-items-center rounded-full bg-white/90 text-green-700">
-                  <ShieldCheck className="size-4" />
-                </span>
-                <div>
-                  <p className="font-semibold">{title}</p>
-                  <p className="text-sm text-green-50/85">{sub}</p>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </div>
-
-        <p className="relative text-xs text-green-50/70">© {new Date().getFullYear()} Khoa Cơ khí · Bộ môn Cơ khí Chế tạo</p>
-      </aside>
-
-      {/* Cột phải — biểu mẫu */}
-      <main className="flex items-center justify-center bg-white p-6 sm:p-10">
-        <div className="w-full max-w-sm">
-          <div className="mb-6 flex items-center gap-2 lg:hidden">
-            <span className="grid size-9 place-items-center rounded-lg bg-green-600 text-white"><GraduationCap className="size-5" /></span>
-            <b className="text-green-800">Khoa Cơ khí</b>
-          </div>
-
-          <h2 className="text-2xl font-extrabold tracking-tight text-gray-900">Đăng nhập</h2>
-          <p className="mt-1 text-sm text-gray-500">Chọn vai trò của bạn để tiếp tục.</p>
-
-          <div role="tablist" aria-label="Vai trò" className="mt-5 grid grid-cols-2 gap-1 rounded-xl border border-green-100 bg-green-50 p-1">
-            {Object.entries(ROLE_PRESETS).map(([key, p]) => {
-              const on = role === key;
-              const Icon = p.icon;
-              return (
-                <button key={key} type="button" role="tab" aria-selected={on}
-                  onClick={() => { setRole(key); setErr(''); }}
-                  className={`flex h-10 items-center justify-center gap-2 rounded-lg text-sm font-semibold transition-colors ${on ? 'bg-green-600 text-white shadow-sm' : 'text-green-800 hover:bg-green-100'}`}>
-                  <Icon className="size-4" />{p.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <form onSubmit={submit} className="mt-5" noValidate>
-            <div className="mb-4">
-              <Label htmlFor="username" required>{role === 'student' ? 'Mã sinh viên' : 'Tên đăng nhập'}</Label>
-              <Input id="username" name="username" autoComplete="username" required
-                placeholder={role === 'student' ? 'CK24OT3301' : 'gv.anh'}
-                value={username} onChange={(e) => setUsername(e.target.value)}
-                aria-invalid={Boolean(err)} />
+          <div className="relative z-10 flex w-full max-w-[420px] flex-col items-center gap-4 sm:gap-6">
+            <div className="inline-flex max-w-full flex-wrap items-center justify-center gap-2 rounded-full bg-white/22 px-4 py-2 text-xs font-extrabold uppercase tracking-[0.06em] text-white shadow-[0_6px_18px_rgba(0,0,0,0.12)] ring-1 ring-white/40 backdrop-blur-[3px] sm:gap-2.5 sm:px-6 sm:py-2.5 sm:text-base">
+              <GraduationCap className="size-4 shrink-0 sm:size-[22px]" />
+              <span>{branding?.school_name || 'Trường Cao đẳng An Giang'}</span>
             </div>
 
-            <div className="mb-2">
-              <Label htmlFor="password" required>Mật khẩu</Label>
+            <div className="flex flex-col items-center">
+              <h1 className="text-xl font-extrabold tracking-tight text-white drop-shadow-[0_2px_10px_rgba(0,0,0,0.18)] sm:text-[1.9rem]">
+                {branding?.department_name || 'Khoa Cơ khí - Xây dựng'}
+              </h1>
+
+              <span aria-hidden="true" className="my-3 h-1 w-14 rounded-full bg-[#f7fcca]/85 shadow-sm sm:my-4" />
+
+              <p className="text-balance text-base font-extrabold uppercase leading-snug tracking-[0.03em] text-[#f7fcca] drop-shadow-[0_2px_8px_rgba(0,0,0,0.2)] sm:text-[1.32rem]">
+                {branding?.app_name || 'Theo dõi điểm danh và chuyên cần của sinh viên'}
+              </p>
+
+              <p className="mt-3 max-w-[360px] text-balance text-xs leading-relaxed text-white/95 drop-shadow-[0_1px_4px_rgba(0,0,0,0.16)] sm:mt-4 sm:text-[15px]">
+                {branding?.login_intro || 'Chào mừng quay trở lại! Hệ thống hỗ trợ quản lý buổi học, điểm danh, điểm tác phong và kết quả kiểm tra trực tuyến.'}
+              </p>
+            </div>
+          </div>
+        </aside>
+
+        {/* Cột phải — Biểu mẫu đăng nhập */}
+        <main className="flex flex-col justify-center bg-white px-5 py-8 sm:px-10 sm:py-12 lg:px-11">
+          <div className="mx-auto w-full max-w-[360px] lg:max-w-[330px]">
+            <h2 className="text-2xl font-extrabold tracking-tight text-gray-800 sm:text-[2rem]">
+              Đăng nhập
+            </h2>
+
+            {/* Chọn vai trò gọn nhẹ */}
+            <div
+              role="tablist"
+              aria-label="Vai trò"
+              className="mt-4 grid grid-cols-2 gap-1 rounded-full bg-slate-100 p-1"
+            >
+              {Object.entries(ROLE_PRESETS).map(([key, p]) => {
+                const on = role === key;
+                const Icon = p.icon;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    role="tab"
+                    aria-selected={on}
+                    onClick={() => {
+                      setRole(key);
+                      setErr('');
+                      setInfo('');
+                    }}
+                    className={`flex h-9 items-center justify-center gap-1.5 rounded-full text-xs font-semibold transition-all ${
+                      on
+                        ? 'bg-white text-teal-700 shadow-sm'
+                        : 'text-gray-500 hover:text-gray-800'
+                    }`}
+                  >
+                    <Icon className="size-3.5 shrink-0" />
+                    <span className="truncate">{p.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <form onSubmit={submit} className="mt-5 space-y-4" noValidate>
+              {/* Ô nhập tên đăng nhập kiểu capsule */}
               <div className="relative">
-                <Input id="password" name="password" required autoComplete="current-password"
-                  type={showPw ? 'text' : 'password'} placeholder="Nhập mật khẩu"
-                  className="pr-10"
-                  value={password} onChange={(e) => setPassword(e.target.value)}
-                  aria-invalid={Boolean(err)} aria-describedby={err ? 'login-err' : undefined} />
-                <button type="button" onClick={() => setShowPw((v) => !v)}
+                <label htmlFor="username" className="sr-only">
+                  {preset.placeholder}
+                </label>
+                <User
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-1/2 left-4 size-4 -translate-y-1/2 text-gray-400"
+                />
+                <input
+                  id="username"
+                  name="username"
+                  type="text"
+                  autoComplete="username"
+                  required
+                  placeholder={preset.placeholder}
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  aria-invalid={Boolean(err)}
+                  className="h-12 w-full rounded-full border border-gray-300 bg-white pr-4 pl-11 text-sm text-gray-800 placeholder:text-gray-400 transition-colors focus:border-teal-500 focus:outline-none focus:ring-3 focus:ring-teal-500/15"
+                />
+              </div>
+
+              {/* Ô nhập mật khẩu kiểu capsule */}
+              <div className="relative">
+                <label htmlFor="password" className="sr-only">
+                  Mật khẩu
+                </label>
+                <Lock
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-1/2 left-4 size-4 -translate-y-1/2 text-gray-400"
+                />
+                <input
+                  id="password"
+                  name="password"
+                  required
+                  autoComplete="current-password"
+                  type={showPw ? 'text' : 'password'}
+                  placeholder="Mật khẩu"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  aria-invalid={Boolean(err)}
+                  aria-describedby={err ? 'login-err' : undefined}
+                  className="h-12 w-full rounded-full border border-gray-300 bg-white pr-11 pl-11 text-sm text-gray-800 placeholder:text-gray-400 transition-colors focus:border-teal-500 focus:outline-none focus:ring-3 focus:ring-teal-500/15"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPw((v) => !v)}
                   aria-label={showPw ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
-                  className="absolute inset-y-0 right-0 grid w-10 place-items-center rounded-r-lg text-gray-400 hover:text-gray-700">
+                  className="absolute inset-y-0 right-1 grid w-10 place-items-center rounded-full text-gray-400 hover:text-gray-700"
+                >
                   {showPw ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
                 </button>
               </div>
-            </div>
 
-            {err && <p id="login-err" role="alert" className="mt-2 rounded-lg bg-red-50 px-3 py-2 text-sm font-medium text-red-600">{err}</p>}
+              {/* Hàng Ghi nhớ & Quên mật khẩu */}
+              <div className="flex items-center justify-between gap-2 px-1 text-xs">
+                <label className="inline-flex cursor-pointer select-none items-center gap-2 text-gray-600">
+                  <input
+                    type="checkbox"
+                    checked={remember}
+                    onChange={(e) => setRemember(e.target.checked)}
+                    className="size-4 rounded border-gray-300 accent-teal-600"
+                  />
+                  <span>Ghi nhớ đăng nhập</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErr('');
+                    setInfo(preset.forgot);
+                  }}
+                  className="font-semibold text-gray-600 transition-colors hover:text-teal-700"
+                >
+                  Quên mật khẩu?
+                </button>
+              </div>
 
-            <Button type="submit" size="lg" className="mt-4 w-full" disabled={busy}>
-              {busy && <Loader2 className="animate-spin" />}
-              {busy ? 'Đang đăng nhập…' : 'Đăng nhập'}
-            </Button>
-          </form>
+              {err && (
+                <p
+                  id="login-err"
+                  role="alert"
+                  className="rounded-xl bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-600 ring-1 ring-red-100"
+                >
+                  {err}
+                </p>
+              )}
 
-          <div className="mt-5 rounded-xl border border-dashed border-green-300 bg-green-50/70 p-3 text-xs text-green-900">
-            <p className="font-semibold">{ROLE_PRESETS[role].hint}</p>
-            <p className="mt-1 text-green-800/80">
-              Tài khoản mẫu: <b>{ROLE_PRESETS[role].user}</b> / <b>{ROLE_PRESETS[role].pass}</b>
+              {info && (
+                <p
+                  role="status"
+                  className="rounded-xl bg-teal-50 px-3.5 py-2.5 text-xs font-medium text-teal-800 ring-1 ring-teal-100"
+                >
+                  {info}
+                </p>
+              )}
+
+              {/* Nút đăng nhập capsule gradient */}
+              <button
+                type="submit"
+                disabled={busy}
+                className="mt-2 flex h-12 w-full items-center justify-center gap-2 rounded-full bg-gradient-to-r from-[#00a9e8] via-[#12b7b1] to-[#3cc58b] text-sm font-bold text-white shadow-[0_8px_20px_-6px_rgba(18,183,177,0.65)] transition-all hover:brightness-105 active:scale-[0.99] disabled:opacity-60"
+              >
+                {busy && <Loader2 className="size-4 animate-spin" />}
+                {busy ? 'Đang đăng nhập…' : 'Đăng nhập'}
+              </button>
+            </form>
+
+            <p className="mt-5 text-center text-xs leading-relaxed text-gray-500">
+              {preset.hint}
             </p>
-            <button type="button" onClick={fillDemo} className="mt-2 font-semibold text-green-700 underline underline-offset-2 hover:text-green-900">
-              Điền tài khoản mẫu
-            </button>
           </div>
-        </div>
-      </main>
+        </main>
+      </div>
+
+      <footer className="relative z-10 mt-5 max-w-full rounded-2xl bg-white/80 px-4 py-2 text-center text-xs font-semibold tracking-wide text-slate-600 shadow-xs backdrop-blur-[2px] sm:mt-6 sm:rounded-full sm:px-5 sm:text-sm">
+        KHOA CƠ KHÍ - XÂY DỰNG THUỘC TRƯỜNG CAO ĐẲNG AN GIANG 2026
+      </footer>
     </div>
   );
 }
